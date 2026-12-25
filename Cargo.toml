@@ -1,0 +1,31 @@
+[package]
+name = "hsg-engine"
+version = "0.1.0"
+edition = "2021"
+description = "HSG-Engine (Holographic Sparse Graph Engine): local-first, zero-GPU, non-Transformer AI engine"
+license = "MIT"
+
+[lib]
+name = "hsg_engine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hsg-engine"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.7", features = ["ws"] }
+tokio = { version = "1", features = ["full"] }
+rayon = "1.10"
+dashmap = "6"
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"] }
+bincode = "1.3"
+rust-embed = "8"
+sysinfo = "0.31"
+clap = { version = "4", features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

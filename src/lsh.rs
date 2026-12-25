@@ -1,0 +1,146 @@
+//! Multi-probe Bit-Sampling LSH index.
+//!
+//! Each of `L` tables samples `K` deterministic bit positions from the
+//! HyperVector and maps them to a bucket (2^K buckets per table). Queries scan
+//! the buckets of their own buckets across all tables, then compute exact
+//! POPCNT Hamming distances to rank candidates — no float comparisons.
+
+use crate::hypervector::HyperVector;
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+pub const DEFAULT_TABLES: usize = 16;
+pub const DEFAULT_SAMPLES: usize = 12;
+pub const DEFAULT_BUCKETS: usize = 1 << DEFAULT_SAMPLES;
+
+/// Identity hasher for integer bucket keys (fast, deterministic).
+#[derive(Default)]
+struct IdentityHasher(u64);
+impl Hasher for IdentityHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        let mut v = 0u64;
+        for (i, &b) in bytes.iter().enumerate() {
+            v |= (b as u64) << ((i % 8) * 8);
+        }
+        self.0 = v;
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.0 = v as u64;
+    }
+}
+type IntMap<V> = HashMap<u64, V, BuildHasherDefault<IdentityHasher>>;
+
+pub struct LshIndex<const WORDS: usize> {
+    tables: Vec<IntMap<Vec<u32>>>,
+    bit_positions: Vec<Vec<usize>>,
+}
+
+impl<const WORDS: usize> LshIndex<WORDS> {
+    pub fn new(seed: u64) -> Self {
+        let mut tables = Vec::with_capacity(DEFAULT_TABLES);
+        let mut bit_positions = Vec::with_capacity(DEFAULT_TABLES);
+        for t in 0..DEFAULT_TABLES {
+            tables.push(IntMap::default());
+            bit_positions.push(HyperVector::<WORDS>::lsh_bit_positions(
+                seed.wrapping_add(t as u64).wrapping_mul(0x9E3779B97F4A7C15),
+                DEFAULT_SAMPLES,
+            ));
+        }
+        Self { tables, bit_positions }
+    }
+
+    #[inline]
+    fn bucket_key<const W: usize>(bits: &[usize], v: &HyperVector<W>) -> u64 {
+        let mut key = 0u64;
+        for (j, &pos) in bits.iter().enumerate() {
+            let bit = (v.words[pos / 64] >> (pos % 64)) & 1;
+            key |= bit << j;
+        }
+        key
+    }
+
+    /// Index a node ID under its vector fingerprint.
+    pub fn insert(&mut self, node_id: u32, v: &HyperVector<WORDS>) {
+        for t in 0..self.tables.len() {
+            let key = Self::bucket_key(&self.bit_positions[t], v);
+            self.tables[t].entry(key).or_default().push(node_id);
+        }
+    }
+
+    /// Collect unique candidate node IDs matching the query across all tables.
+    pub fn candidates(&self, query: &HyperVector<WORDS>) -> Vec<u32> {
+        let mut seen = Vec::new();
+        let mut out = Vec::new();
+        for t in 0..self.tables.len() {
+            let key = Self::bucket_key(&self.bit_positions[t], query);
+            if let Some(bucket) = self.tables[t].get(&key) {
+                for &id in bucket {
+                    // Simple direct-mapped dedupe by ID for small candidate sets.
+                    let idu = id as usize;
+                    if !seen.contains(&id) {
+                        if seen.len() < 4096 {
+                            seen.push(idu as u32);
+                        }
+                        out.push(id);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn len(&self) -> usize {
+        self.tables.iter().map(|t| t.values().map(|v| v.len()).sum::<usize>()).sum::<usize>() / self.tables.len().max(1)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tables.iter().all(|t| t.is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lsh_scales_cleanly_and_finds_near_neighbors() {
+        let mut index = LshIndex::<32>::new(1);
+        let target = HyperVector::<32>::from_seed(b"needle", 5);
+        for id in 0..200u32 {
+            let v = HyperVector::<32>::from_seed(format!("hay{id}").as_bytes(), 5);
+            if id == 77 {
+                index.insert(id, &target);
+            } else {
+                index.insert(id, &v);
+            }
+        }
+        let cands = index.candidates(&target);
+        assert!(cands.contains(&77), "exact match must be a candidate");
+        // Exact Hamming ranking over candidates.
+        let mut best: Vec<(u32, u32)> = cands
+            .iter()
+            .map(|&id| {
+                let v = if id == 77 {
+                    target.clone()
+                } else {
+                    HyperVector::<32>::from_seed(format!("hay{id}").as_bytes(), 5)
+                };
+                (id, target.hamming_distance(&v))
+            })
+            .collect();
+        best.sort_by_key(|&(_, d)| d);
+        assert_eq!(best[0].0, 77);
+        assert!(best.iter().take(3).any(|&(id, _)| id == 77));
+    }
+
+    #[test]
+    fn every_vector_is_retrievable_by_exact_match() {
+        let mut index = LshIndex::<16>::new(9);
+        let v = HyperVector::<16>::from_seed(b"only", 9);
+        index.insert(3, &v);
+        assert_eq!(index.candidates(&v), vec![3]);
+    }
+}

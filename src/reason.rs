@@ -1,0 +1,523 @@
+//! Reasoning engine: System-1 recall, System-2 iterative working memory,
+//! deterministic symbolic triggers and a gated creativity/resonance slider.
+//!
+//! All scoring is integer arithmetic. `creativity_permille` is 0..=1000:
+//!   0    -> strict factual mode: zero bit-jitter, no synthetic edges, top-1.
+//!   > 0  -> controlled bit-jitter (1..=4% of bits), synthetic dream bridges
+//!           unlocked, top-K sampling weighted by integer edge counts.
+
+use crate::graph::{EdgeType, Horizon, NodeId, SparseGraph};
+use crate::hypervector::HyperVector;
+use crate::symbolic::{self, SymbolicTrigger};
+use crate::tokenizer::{TokenKind, Tokenizer};
+use std::collections::HashMap;
+
+/// Maximum synthetic edge weight, kept small and isolated from observed edges.
+pub const SYNTHETIC_WEIGHT_CAP: u32 = 1;
+/// Default integer weight cap used during propagation.
+pub const PROPAGATION_WEIGHT_CAP: u32 = 64;
+
+#[derive(Clone, Debug)]
+pub struct ThinkConfig {
+    /// 0 = instant System-1 recall; 3..=5 = multi-hop System-2 reasoning.
+    pub thinking_steps: u32,
+    /// 0..=1000 creativity / resonance (0 = strict factual).
+    pub creativity_permille: u32,
+    /// Beam width for hypothesis propagation.
+    pub beam_width: usize,
+    /// Number of tokens to emit.
+    pub max_tokens: usize,
+    /// Per-hop decay for spreading activation (permille).
+    pub decay_permille: u64,
+}
+
+impl Default for ThinkConfig {
+    fn default() -> Self {
+        Self {
+            thinking_steps: 0,
+            creativity_permille: 0,
+            beam_width: 8,
+            max_tokens: 32,
+            decay_permille: 700,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct HopTrace {
+    pub step: u32,
+    pub activated: Vec<(NodeId, String, u32)>,
+    pub used_synthetic: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ThoughtTrace {
+    pub prompt: String,
+    pub symbolic: Option<SymbolicTrigger>,
+    pub hops: Vec<HopTrace>,
+    pub predicted: Vec<(String, u32)>,
+    pub used_synthetic: bool,
+    pub creativity_permille: u32,
+    pub thinking_steps: u32,
+}
+
+/// Integer weight of an edge horizon: nearer context = stronger activation.
+fn horizon_weight(h: Horizon) -> u64 {
+    match h {
+        Horizon::Immediate => 3,
+        Horizon::ShortRange => 2,
+        Horizon::LongRange => 1,
+    }
+}
+
+pub struct Engine<const WORDS: usize> {
+    pub graph: SparseGraph<WORDS>,
+}
+
+impl<const WORDS: usize> Engine<WORDS> {
+    pub fn new(seed: u64) -> Self {
+        Self {
+            graph: SparseGraph::new(seed),
+        }
+    }
+
+    /// Train on arbitrary text (tokenizes then runs single-pass Hebbian).
+    pub fn train_text(&self, text: &str) -> usize {
+        let tokens: Vec<String> = Tokenizer::tokenize(text)
+            .into_iter()
+            .filter(|t| t.kind != TokenKind::Whitespace)
+            .map(|t| t.text)
+            .collect();
+        self.graph.train_tokens(&tokens);
+        tokens.len()
+    }
+
+    fn prompt_tokens(prompt: &str) -> Vec<String> {
+        Tokenizer::tokenize(prompt)
+            .into_iter()
+            .filter(|t| t.kind != TokenKind::Whitespace)
+            .map(|t| t.text)
+            .collect()
+    }
+
+    /// Positional context fingerprint over the trailing window of `tokens`.
+    fn context_vector(&self, tokens: &[String]) -> HyperVector<WORDS> {
+        let w = crate::graph::CONTEXT_WINDOW.min(tokens.len());
+        if w == 0 {
+            return HyperVector::zero();
+        }
+        let start = tokens.len() - w;
+        let mut parts: Vec<HyperVector<WORDS>> = Vec::with_capacity(w);
+        for (k, tok) in tokens[start..].iter().rev().enumerate() {
+            parts.push(Tokenizer::encode::<WORDS>(tok).permute(64 * (k + 1)));
+        }
+        HyperVector::bundle(&parts)
+    }
+
+    /// Find the depth-1 context node whose vector best matches `q` within the
+    /// context match radius.
+    fn best_context_node(&self, q: &HyperVector<WORDS>) -> Option<(NodeId, u32)> {
+        let radius = crate::graph::context_match_radius::<WORDS>();
+        for (id, dist) in self.graph.top_k(q, 64) {
+            if dist > radius {
+                break;
+            }
+            if self
+                .graph
+                .nodes
+                .get(&id)
+                .map(|n| n.depth == 1)
+                .unwrap_or(false)
+            {
+                return Some((id, dist));
+            }
+        }
+        None
+    }
+
+    /// Candidate tokens reachable from a frontier of *token* nodes, ordered by
+    /// integer activation score. Synthetic edges only when creativity > 0.
+    fn token_candidates(
+        &self,
+        frontier: &HashMap<NodeId, u64>,
+        cfg: &ThinkConfig,
+    ) -> Vec<(NodeId, u64)> {
+        let allow_synthetic = cfg.creativity_permille > 0;
+        let mut scores: HashMap<NodeId, u64> = HashMap::new();
+        for (&node, &score) in frontier {
+            for nb in self.graph.outgoing(node, allow_synthetic) {
+                if nb.edge_type == EdgeType::Synthetic && nb.weight > SYNTHETIC_WEIGHT_CAP {
+                    continue;
+                }
+                let is_token = self
+                    .graph
+                    .nodes
+                    .get(&nb.node)
+                    .map(|n| n.depth == 0 && n.token.is_some())
+                    .unwrap_or(false);
+                if !is_token {
+                    continue;
+                }
+                let w = (nb.weight.min(PROPAGATION_WEIGHT_CAP) as u64)
+                    .max(1)
+                    .saturating_mul(horizon_weight(nb.horizon));
+                let add = score.saturating_mul(w).min(1_000_000);
+                let e = scores.entry(nb.node).or_insert(0);
+                *e = e.saturating_add(add).min(1_000_000);
+            }
+        }
+        let mut ranked: Vec<(NodeId, u64)> = scores.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        ranked
+    }
+
+    /// Score token candidates from an exact context match: the outgoing
+    /// (Observed) edges of the matched context node.
+    fn system1_candidates(
+        &self,
+        tokens: &[String],
+        cfg: &ThinkConfig,
+        trace: Option<&mut ThoughtTrace>,
+    ) -> Vec<(NodeId, u64)> {
+        let q = self.context_vector(tokens);
+        if let Some((ctx_node, _)) = self.best_context_node(&q) {
+            self.graph.touch(ctx_node);
+            if let Some(tr) = trace {
+                tr.hops.push(HopTrace {
+                    step: 0,
+                    activated: vec![(
+                        ctx_node,
+                        format!("ctx#{}", ctx_node),
+                        self.graph
+                            .nodes
+                            .get(&ctx_node)
+                            .map(|n| n.activation.load(std::sync::atomic::Ordering::Relaxed))
+                            .unwrap_or(0),
+                    )],
+                    used_synthetic: false,
+                });
+            }
+            let mut frontier = HashMap::new();
+            frontier.insert(ctx_node, 1000u64);
+            return self.token_candidates(&frontier, cfg);
+        }
+        // Fallback: direct continuation of the last prompt token.
+        if let Some(last) = tokens.last() {
+            if let Some(id) = self.graph.token_map.get(last.as_str()) {
+                let mut frontier = HashMap::new();
+                frontier.insert(*id, 500u64);
+                return self.token_candidates(&frontier, cfg);
+            }
+        }
+        Vec::new()
+    }
+
+    /// System-2: spreading-activation multi-hop reasoning over the graph.
+    ///
+    /// Seeds are the prompt's token nodes, weighted by recency. Each hop
+    /// spreads activation along forward and backward edges (Observed only
+    /// unless creativity > 0), decaying by `decay_permille` and horizon
+    /// weight. The working memory register is permuted/bundled each hop with
+    /// the step role (`Step_i ^ Node_j`) and re-queried through LSH so bridge
+    /// context nodes are surfaced in the trace.
+    fn system2_candidates(
+        &self,
+        tokens: &[String],
+        cfg: &ThinkConfig,
+        trace: &mut ThoughtTrace,
+    ) -> Vec<(NodeId, u64)> {
+        let allow_synthetic = cfg.creativity_permille > 0;
+
+        // --- Seeds: known prompt token nodes, weighted by distance from the
+        // last *known* token (the query's focus). Unknown prompt words are
+        // skipped rather than diluting the recency signal.
+        let known: Vec<NodeId> = tokens
+            .iter()
+            .filter_map(|tok| self.graph.token_map.get(tok.as_str()).map(|v| *v))
+            .collect();
+        let mut activation: HashMap<NodeId, u64> = HashMap::new();
+        for (idx, id) in known.iter().enumerate() {
+            let pos_from_end = known.len() - 1 - idx;
+            let recency: u64 = match pos_from_end {
+                0 => 3000,
+                1 => 1000,
+                2 => 700,
+                _ => 500,
+            };
+            let e = activation.entry(*id).or_insert(0);
+            *e = e.saturating_add(recency).min(1_000_000);
+        }
+        if activation.is_empty() {
+            return Vec::new();
+        }
+        let prompt_set: std::collections::HashSet<NodeId> = known.iter().copied().collect();
+
+        // --- Spreading activation: accumulate token evidence over N hops ---
+        let mut token_evidence: HashMap<NodeId, u64> = HashMap::new();
+        let mut working_memory = self.context_vector(tokens);
+        let mut layer = activation.clone();
+
+        for step in 1..=cfg.thinking_steps {
+            // Later hops contribute exponentially less evidence: the first
+            // relational hop from the focused prompt token is the strongest.
+            let hop_discount: u64 = match step {
+                1 => 1000,
+                2 => 250,
+                3 => 111,
+                _ => 50,
+            };
+            let role = Tokenizer::encode::<WORDS>(&format!("step-{step}"));
+            let mut parts: Vec<HyperVector<WORDS>> = Vec::new();
+            let mut hop_activated: Vec<(NodeId, String, u32)> = Vec::new();
+            for &node in layer.keys() {
+                if let Some(n) = self.graph.nodes.get(&node) {
+                    parts.push(n.vector.xor(&role));
+                    hop_activated.push((
+                        node,
+                        self.node_label(node),
+                        n.activation.load(std::sync::atomic::Ordering::Relaxed),
+                    ));
+                }
+            }
+            parts.push(working_memory.clone());
+            let next_wm = HyperVector::bundle(&parts).permute(64 * ((step as usize % 16) + 1));
+
+            let mut next_layer: HashMap<NodeId, u64> = HashMap::new();
+            let mut used_synthetic = false;
+            for (&node, &score) in &layer {
+                let base = score.saturating_mul(cfg.decay_permille) / 1000;
+                if base == 0 {
+                    continue;
+                }
+                let neighbours = self
+                    .graph
+                    .outgoing(node, allow_synthetic)
+                    .into_iter()
+                    .chain(self.graph.incoming(node, allow_synthetic).into_iter());
+                for nb in neighbours {
+                    if nb.edge_type == EdgeType::Synthetic {
+                        if nb.weight > SYNTHETIC_WEIGHT_CAP {
+                            continue;
+                        }
+                        used_synthetic = true;
+                    }
+                    let w = (nb.weight.min(PROPAGATION_WEIGHT_CAP) as u64)
+                        .max(1)
+                        .saturating_mul(horizon_weight(nb.horizon));
+                    let add = base.saturating_mul(w).min(1_000_000);
+                    let e = next_layer.entry(nb.node).or_insert(0);
+                    *e = e.saturating_add(add).min(1_000_000);
+
+                    if self
+                        .graph
+                        .nodes
+                        .get(&nb.node)
+                        .map(|n| n.depth == 0 && n.token.is_some())
+                        .unwrap_or(false)
+                    {
+                        // Prompt tokens are context, not answers: downweight.
+                        let prompt_penalty = if prompt_set.contains(&nb.node) { 4 } else { 1 };
+                        let contrib = (add.saturating_mul(hop_discount) / 1000) / prompt_penalty;
+                        let te = token_evidence.entry(nb.node).or_insert(0);
+                        *te = te.saturating_add(contrib).min(1_000_000);
+                    }
+                }
+            }
+
+            // Bridge query: re-query with working memory for context nodes.
+            for (id, dist) in self.graph.top_k(&next_wm, cfg.beam_width) {
+                if let Some(n) = self.graph.nodes.get(&id) {
+                    if n.depth == 1 && dist <= crate::graph::context_match_radius::<WORDS>() {
+                        let e = next_layer.entry(id).or_insert(0);
+                        *e = e.saturating_add(300).min(1_000_000);
+                        hop_activated.push((
+                            id,
+                            format!("ctx#{}", n.id),
+                            n.activation.load(std::sync::atomic::Ordering::Relaxed),
+                        ));
+                    }
+                }
+            }
+
+            working_memory = next_wm;
+            trace.hops.push(HopTrace {
+                step,
+                activated: hop_activated,
+                used_synthetic,
+            });
+            trace.used_synthetic |= used_synthetic;
+            layer = next_layer;
+        }
+
+        let mut ranked: Vec<(NodeId, u64)> = token_evidence.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        ranked.truncate(cfg.beam_width.max(8));
+        ranked
+    }
+
+    fn node_label(&self, id: NodeId) -> String {
+        self.graph
+            .nodes
+            .get(&id)
+            .map(|n| {
+                n.token
+                    .clone()
+                    .or_else(|| n.label.clone())
+                    .unwrap_or_else(|| format!("#{}", n.id))
+            })
+            .unwrap_or_default()
+    }
+
+    /// Pick the next token from ranked candidates.
+    fn pick_token(&self, ranked: &[(NodeId, u64)], cfg: &ThinkConfig) -> Option<NodeId> {
+        let valid: Vec<(NodeId, u64)> = ranked
+            .iter()
+            .copied()
+            .filter(|(id, _)| {
+                self.graph
+                    .nodes
+                    .get(id)
+                    .map(|n| n.depth == 0 && n.token.is_some())
+                    .unwrap_or(false)
+            })
+            .collect();
+        if valid.is_empty() {
+            return None;
+        }
+        if cfg.creativity_permille == 0 {
+            return Some(valid[0].0);
+        }
+        // Weighted sampling across top-K by integer score (deterministic seed).
+        let k = valid.len().min(cfg.beam_width).max(1);
+        let pool = &valid[..k];
+        let total: u64 = pool.iter().map(|(_, s)| *s).sum();
+        if total == 0 {
+            return Some(pool[0].0);
+        }
+        let seed = self
+            .graph
+            .clock
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let mut pick = seed % total;
+        for (id, score) in pool {
+            if pick < *score {
+                return Some(*id);
+            }
+            pick -= *score;
+        }
+        Some(pool[0].0)
+    }
+
+    /// Answer a prompt: symbolic trigger first, then graph recall/reasoning.
+    pub fn think(&self, prompt: &str, cfg: &ThinkConfig) -> (String, ThoughtTrace) {
+        let prompt_tokens = Self::prompt_tokens(prompt);
+        let mut trace = ThoughtTrace {
+            prompt: prompt.to_string(),
+            symbolic: symbolic::detect(prompt),
+            hops: Vec::new(),
+            predicted: Vec::new(),
+            used_synthetic: false,
+            creativity_permille: cfg.creativity_permille,
+            thinking_steps: cfg.thinking_steps,
+        };
+
+        // 1. Deterministic symbolic trigger: exact answer at max confidence.
+        if let Some(trigger) = &trace.symbolic {
+            let result = trigger.result_string();
+            trace.predicted.push((result.clone(), u32::MAX));
+            return (result, trace);
+        }
+
+        // 2. Graph recall / reasoning.
+        let mut emitted: Vec<String> = Vec::new();
+        let mut working_tokens = prompt_tokens.clone();
+        for step_idx in 0..cfg.max_tokens {
+            let mut scratch = ThoughtTrace {
+                prompt: String::new(),
+                symbolic: None,
+                hops: Vec::new(),
+                predicted: Vec::new(),
+                used_synthetic: false,
+                creativity_permille: cfg.creativity_permille,
+                thinking_steps: cfg.thinking_steps,
+            };
+            let ranked = if cfg.thinking_steps > 0 {
+                self.system2_candidates(
+                    &working_tokens,
+                    cfg,
+                    if step_idx == 0 { &mut trace } else { &mut scratch },
+                )
+            } else {
+                self.system1_candidates(
+                    &working_tokens,
+                    cfg,
+                    if step_idx == 0 { Some(&mut trace) } else { None },
+                )
+            };
+
+            if step_idx == 0 {
+                trace.predicted = ranked
+                    .iter()
+                    .take(cfg.beam_width)
+                    .map(|(id, s)| (self.node_label(*id), *s as u32))
+                    .collect();
+            }
+            let Some(next_id) = self.pick_token(&ranked, cfg) else {
+                break;
+            };
+            self.graph.touch(next_id);
+            let Some(token) = self.graph.nodes.get(&next_id).and_then(|n| n.token.clone()) else {
+                break;
+            };
+            emitted.push(token.clone());
+            working_tokens.push(token);
+            if working_tokens.len() > 64 {
+                let drain = working_tokens.len() - 64;
+                working_tokens.drain(0..drain);
+            }
+            if emitted
+                .last()
+                .map(|t| crate::graph::is_sentence_break(t))
+                .unwrap_or(false)
+            {
+                break;
+            }
+        }
+
+        (join_tokens(&emitted), trace)
+    }
+}
+
+/// Join tokens with simple detokenization rules: no space before punctuation,
+/// no space after opening brackets.
+pub fn join_tokens(tokens: &[String]) -> String {
+    let mut out = String::new();
+    for (i, t) in tokens.iter().enumerate() {
+        let no_space_before = matches!(
+            t.as_str(),
+            "." | "," | "!" | "?" | ";" | ":" | ")" | "]" | "}" | "'" | "’"
+        );
+        let prev_is_open = i > 0 && matches!(tokens[i - 1].as_str(), "(" | "[" | "{" | "\"" | "'");
+        if i > 0 && !no_space_before && !prev_is_open && !t.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(t);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_tokens_is_readable() {
+        let toks: Vec<String> = ["The", "car", ".", "(", "red", ")"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(join_tokens(&toks), "The car. (red)");
+    }
+}

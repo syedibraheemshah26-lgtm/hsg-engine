@@ -1,0 +1,16 @@
+//! HSG-Engine core library (Milestone 1).
+//!
+//! Bitwise Hyperdimensional Computing + a self-growing Hebbian sparse graph +
+//! System-2 working-memory reasoning + deterministic symbolic triggers.
+
+pub mod graph;
+pub mod hypervector;
+pub mod lsh;
+pub mod reason;
+pub mod symbolic;
+pub mod tokenizer;
+
+pub use graph::{EdgeType, Horizon, NodeId, SparseGraph};
+pub use hypervector::{BitWidth, HyperVector};
+pub use reason::{Engine, ThinkConfig, ThoughtTrace};
+pub use tokenizer::Tokenizer;
