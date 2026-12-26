@@ -13,15 +13,27 @@ if (-not (Test-Path $Launcher)) {
 }
 
 # Pick a directory that is already on PATH so no environment edits are needed.
+# .cargo\bin first: it is on PATH in existing shells, unlike a freshly added dir.
 if (-not $BinDir) {
     $onPath = ([Environment]::GetEnvironmentVariable('Path', 'User') -split ';') +
               ([Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';')
-    foreach ($cand in @("$env:USERPROFILE\bin", $env:USERPROFILE)) {
-        if ($cand -and ($onPath -contains $cand)) { $BinDir = $cand; break }
+    foreach ($cand in @("$env:USERPROFILE\.cargo\bin", "$env:USERPROFILE\bin", $env:USERPROFILE)) {
+        if ($cand -and ($onPath -contains $cand) -and (Test-Path $cand)) { $BinDir = $cand; break }
     }
     if (-not $BinDir) { $BinDir = "$env:USERPROFILE\bin" }
 }
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
+
+# Drop stale shims from other candidate locations so only one hsg resolves.
+foreach ($cand in @("$env:USERPROFILE\.cargo\bin", "$env:USERPROFILE\bin", $env:USERPROFILE)) {
+    $old = Join-Path $cand "hsg.cmd"
+    if ((Test-Path $old) -and ($old -ne (Join-Path $BinDir "hsg.cmd"))) {
+        if ((Get-Content $old -Raw -ErrorAction SilentlyContinue) -match "hsg\.ps1") {
+            Remove-Item $old -Force -ErrorAction SilentlyContinue
+            Write-Host "install-hsg: removed stale $old"
+        }
+    }
+}
 
 $shim = Join-Path $BinDir "hsg.cmd"
 $body = @"

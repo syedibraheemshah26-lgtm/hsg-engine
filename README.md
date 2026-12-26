@@ -141,8 +141,9 @@ One-time setup on Windows, from the repo root:
 powershell -ExecutionPolicy Bypass -File scripts\install-hsg.ps1
 ```
 
-That writes `hsg.cmd` into a directory already on your PATH (`%USERPROFILE%`
-here) and points it at `scripts\hsg.ps1`. After that:
+Run it from the repo root. It writes `hsg.cmd` into `%USERPROFILE%\.cargo\bin`
+(already on your PATH, so it works in shells you already have open) pointing at
+`scripts\hsg.ps1`, and removes any older `hsg.cmd` it finds elsewhere. After that:
 
 ```powershell
 hsg                # pull latest, rebuild, serve http://127.0.0.1:8080
