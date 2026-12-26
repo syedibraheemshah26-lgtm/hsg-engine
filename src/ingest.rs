@@ -127,6 +127,63 @@ pub fn ingest_text<const WORDS: usize>(
     ingest_tokens(graph, &tokens, cfg)
 }
 
+/// Like [`ingest_tokens`] but polls a [`Control`] between chunks so a long
+/// training run can be paused or stopped without losing progress.
+/// Returns `true` when the run was stopped early (paused runs finish).
+pub fn ingest_tokens_controlled<const WORDS: usize>(
+    graph: &SparseGraph<WORDS>,
+    tokens: &[String],
+    cfg: &IngestConfig,
+    ctl: &crate::job::Control,
+) -> (IngestReport, bool) {
+    let start = std::time::Instant::now();
+    let chunk_len = cfg.chunk_tokens.max(MIN_CHUNK_TOKENS);
+    let ranges: Vec<(usize, usize)> = (0..tokens.len())
+        .step_by(chunk_len)
+        .map(|s| (s, (s + chunk_len).min(tokens.len())))
+        .collect();
+    ctl.set_total(tokens.len() as u64);
+    let threads_used = if cfg.threads > 0 {
+        cfg.threads
+    } else {
+        rayon::current_num_threads()
+    };
+    let mut stopped = false;
+    for &(s, e) in &ranges {
+        if ctl.wait_if_paused() {
+            stopped = true;
+            break;
+        }
+        let prior_start = s.saturating_sub(CONTEXT_WINDOW);
+        let lookahead_end = (e + COOCCURRENCE_WINDOW - 1).min(tokens.len());
+        graph.train_chunk(&tokens[s..e], &tokens[prior_start..s], &tokens[e..lookahead_end]);
+        ctl.add((e - s) as u64);
+    }
+    let done = ctl.progress().0 as usize;
+    (
+        IngestReport {
+            tokens: done,
+            chunks: ranges.len(),
+            threads_used,
+            nodes_after: graph.node_count(),
+            edges_after: graph.edge_count(),
+            elapsed_ms: start.elapsed().as_millis(),
+        },
+        stopped,
+    )
+}
+
+/// Tokenize + ingest plain text with pause/stop support.
+pub fn ingest_text_controlled<const WORDS: usize>(
+    graph: &SparseGraph<WORDS>,
+    text: &str,
+    cfg: &IngestConfig,
+    ctl: &crate::job::Control,
+) -> (IngestReport, bool) {
+    let tokens = tokenize_stream(text);
+    ingest_tokens_controlled(graph, &tokens, cfg, ctl)
+}
+
 /// Streaming ingestion helper: feeds text line-by-line, counting tokens/sec
 /// for the UI telemetry header. Uses a shared atomic counter so multiple
 /// producers can report into one throughput metric.

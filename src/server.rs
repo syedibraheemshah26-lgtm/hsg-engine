@@ -33,6 +33,50 @@ use std::path::PathBuf;
 #[folder = "assets/"]
 struct Assets;
 
+/// A background job (training or crawling) that can be paused / resumed / stopped.
+pub struct Job {
+    pub id: u64,
+    pub kind: &'static str,
+    pub label: String,
+    pub ctl: Arc<crate::job::Control>,
+    pub started: std::time::Instant,
+    /// "running" | "paused" | "stopping" | "done" | "error"
+    pub phase: parking_lot::Mutex<String>,
+    pub message: parking_lot::Mutex<String>,
+    pub result: parking_lot::Mutex<Option<serde_json::Value>>,
+}
+
+impl Job {
+    pub fn new(kind: &'static str, label: impl Into<String>) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            kind,
+            label: label.into(),
+            ctl: Arc::new(crate::job::Control::new(0)),
+            started: std::time::Instant::now(),
+            phase: parking_lot::Mutex::new("running".into()),
+            message: parking_lot::Mutex::new(String::new()),
+            result: parking_lot::Mutex::new(None),
+        }
+    }
+
+    pub fn snapshot(&self) -> serde_json::Value {
+        let (done, total) = self.ctl.progress();
+        let phase = self.phase.lock().clone();
+        serde_json::json!({
+            "id": self.id,
+            "kind": self.kind,
+            "label": self.label,
+            "phase": phase,
+            "progress": { "done": done, "total": total },
+            "elapsed_ms": self.started.elapsed().as_millis(),
+            "message": self.message.lock().clone(),
+            "result": *self.result.lock(),
+        })
+    }
+}
+
 /// Shared server state. `Engine` is internally synchronized (DashMap + atomics),
 /// so a single `Arc` can be shared across axum tasks. The `RwLock` around the
 /// `Arc` lets `/api/load` swap in a freshly loaded graph atomically.
@@ -42,6 +86,14 @@ pub struct AppState<const WORDS: usize> {
     pub label: parking_lot::Mutex<String>,
     pub requests: AtomicU64,
     pub started_at: std::time::Instant,
+    /// Directory holding named `.hsg` models.
+    pub models_dir: PathBuf,
+    /// Name of the currently open model (file stem).
+    pub model: parking_lot::Mutex<String>,
+    /// The single active background job, if any.
+    pub job: parking_lot::Mutex<Option<Arc<Job>>>,
+    /// Autosave the open model to `models_dir` when a job finishes.
+    pub autosave: std::sync::atomic::AtomicBool,
 }
 
 impl<const WORDS: usize> AppState<WORDS> {
@@ -52,7 +104,21 @@ impl<const WORDS: usize> AppState<WORDS> {
             label: parking_lot::Mutex::new(label.into()),
             requests: AtomicU64::new(0),
             started_at: std::time::Instant::now(),
+            models_dir: PathBuf::from("models"),
+            model: parking_lot::Mutex::new("default".into()),
+            job: parking_lot::Mutex::new(None),
+            autosave: std::sync::atomic::AtomicBool::new(true),
         }
+    }
+
+    pub fn with_models_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.models_dir = dir.into();
+        self
+    }
+
+    pub fn with_model(mut self, name: impl Into<String>) -> Self {
+        *self.model.get_mut() = name.into();
+        self
     }
 
     /// Cheap clone of the current engine handle.
@@ -63,6 +129,37 @@ impl<const WORDS: usize> AppState<WORDS> {
     /// Swap in a newly loaded graph (used by `/api/load`).
     pub fn replace_engine(&self, graph: crate::graph::SparseGraph<WORDS>) {
         *self.engine.write() = Arc::new(Engine { graph });
+    }
+
+    /// Save the current graph to `models_dir/<model>.hsg` (best effort).
+    pub fn autosave_current(&self) {
+        if !self.autosave.load(Ordering::Relaxed) {
+            return;
+        }
+        let name = self.model.lock().clone();
+        if name.is_empty() {
+            return;
+        }
+        let path = self.model_path(&name);
+        let _ = save_hsg(&self.engine().graph, &path, &name);
+    }
+
+    pub fn model_path(&self, name: &str) -> PathBuf {
+        self.models_dir.join(format!("{}.hsg", sanitize_model_name(name)))
+    }
+}
+
+/// Keep model names to a safe filename charset.
+pub fn sanitize_model_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' { c } else { '_' })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.').to_string();
+    if trimmed.is_empty() {
+        "default".into()
+    } else {
+        trimmed
     }
 }
 
@@ -228,6 +325,17 @@ pub fn router<const WORDS: usize>(state: Arc<AppState<WORDS>>) -> Router {
         .route("/api/save", post(save))
         .route("/api/load", post(load))
         .route("/api/crawl", post(crawl_endpoint))
+        .route("/api/models", get(list_models))
+        .route("/api/models/new", post(new_model))
+        .route("/api/models/open", post(open_model))
+        .route("/api/models/delete", post(delete_model))
+        .route("/api/models/rename", post(rename_model))
+        .route("/api/job", get(job_status))
+        .route("/api/job/pause", post(job_pause))
+        .route("/api/job/resume", post(job_resume))
+        .route("/api/job/stop", post(job_stop))
+        .route("/api/train/start", post(train_start))
+        .route("/api/crawl/start", post(crawl_start))
         .route("/api/graph", get(graph))
         .route("/api/node", get(node))
         .route("/ws", get(ws_handler))
@@ -466,25 +574,52 @@ async fn load<const WORDS: usize>(
     })))
 }
 
-async fn crawl_endpoint<const WORDS: usize>(
-    State(state): State<Arc<AppState<WORDS>>>,
-    Json(req): Json<CrawlRequest>,
-) -> Result<Json<CrawlResponse>, (StatusCode, String)> {
-    bump(&state);
-    let cfg = crate::web::CrawlConfig {
-        seeds: req
-            .seeds
-            .unwrap_or_else(|| crate::web::DEFAULT_SEEDS.iter().map(|s| s.to_string()).collect()),
-        allowed_hosts: req
-            .allowed_hosts
-            .unwrap_or_else(|| crate::web::DEFAULT_HOSTS.iter().map(|s| s.to_string()).collect()),
+/// Host part of a URL (no scheme, no path), lowercased.
+fn host_of_url(url: &str) -> Option<String> {
+    let rest = url.split_once("://").map(|(_, r)| r)?;
+    let host = rest.split('/').next()?.split(':').next()?;
+    if host.is_empty() { None } else { Some(host.to_ascii_lowercase()) }
+}
+
+/// Build a crawl config from a request. Custom seeds widen the default
+/// allowlist to their own hosts so a user-supplied URL is never silently blocked.
+fn crawl_config_from(req: CrawlRequest) -> crate::web::CrawlConfig {
+    let seeds: Vec<String> = req
+        .seeds
+        .unwrap_or_else(|| crate::web::DEFAULT_SEEDS.iter().map(|s| s.to_string()).collect());
+    let allowed_hosts: Vec<String> = match req.allowed_hosts {
+        Some(h) => h,
+        None => {
+            let mut hosts: Vec<String> =
+                crate::web::DEFAULT_HOSTS.iter().map(|s| s.to_string()).collect();
+            for s in &seeds {
+                if let Some(h) = host_of_url(s) {
+                    if !hosts.iter().any(|x| x.eq_ignore_ascii_case(&h)) {
+                        hosts.push(h);
+                    }
+                }
+            }
+            hosts
+        }
+    };
+    crate::web::CrawlConfig {
+        seeds,
+        allowed_hosts,
         max_pages: req.max_pages.unwrap_or(25).min(500),
         max_depth: req.max_depth.unwrap_or(2).min(4),
         delay_ms: req.delay_ms.unwrap_or(1000).max(250),
         frontier_path: req.frontier_path.map(std::path::PathBuf::from),
         corpus_dir: req.corpus_dir.map(std::path::PathBuf::from),
         ..Default::default()
-    };
+    }
+}
+
+async fn crawl_endpoint<const WORDS: usize>(
+    State(state): State<Arc<AppState<WORDS>>>,
+    Json(req): Json<CrawlRequest>,
+) -> Result<Json<CrawlResponse>, (StatusCode, String)> {
+    bump(&state);
+    let cfg = crawl_config_from(req);
     let engine = state.engine();
     let report = tokio::task::spawn_blocking(move || crate::web::crawl(&engine.graph, &cfg))
         .await
@@ -505,6 +640,307 @@ async fn crawl_endpoint<const WORDS: usize>(
         edges: state.engine().graph.edge_count(),
     }))
 }
+// ---------------------------------------------------------------------------
+// Models: a small library of named .hsg files under models_dir
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct ModelRequest {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    new_name: Option<String>,
+    #[serde(default)]
+    bits: Option<usize>,
+}
+
+fn model_info(state_path: &PathBuf) -> serde_json::Value {
+    let name = state_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model")
+        .to_string();
+    let bytes = std::fs::metadata(state_path).map(|m| m.len()).unwrap_or(0);
+    let modified = std::fs::metadata(state_path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    serde_json::json!({ "name": name, "bytes": bytes, "modified": modified })
+}
+
+async fn list_models<const WORDS: usize>(
+    State(state): State<Arc<AppState<WORDS>>>,
+) -> Json<serde_json::Value> {
+    bump(&state);
+    let mut models: Vec<serde_json::Value> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&state.models_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("hsg") {
+                models.push(model_info(&p));
+            }
+        }
+    }
+    models.sort_by(|a, b| {
+        b["modified"]
+            .as_u64()
+            .cmp(&a["modified"].as_u64())
+    });
+    Json(serde_json::json!({
+        "current": state.model.lock().clone(),
+        "models_dir": state.models_dir.display().to_string(),
+        "models": models,
+    }))
+}
+
+async fn new_model<const WORDS: usize>(
+    State(state): State<Arc<AppState<WORDS>>>,
+    Json(req): Json<ModelRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    bump(&state);
+    if job_active(&state) {
+        return Err((StatusCode::CONFLICT, "a job is running; stop it first".into()));
+    }
+    let name = sanitize_model_name(req.name.as_deref().unwrap_or("untitled"));
+    let _ = std::fs::create_dir_all(&state.models_dir);
+    let seed = req.bits.unwrap_or(2048) as u64 ^ 0x4853_472D_454E_4749;
+    let engine = Engine::<WORDS>::new(seed);
+    *state.label.lock() = name.clone();
+    *state.model.lock() = name.clone();
+    state.replace_engine(engine.graph);
+    // Persist an empty model so it shows up in the list immediately.
+    let _ = save_hsg(&state.engine().graph, &state.model_path(&name), &name);
+    Ok(Json(serde_json::json!({ "model": name, "nodes": 0, "edges": 0 })))
+}
+
+async fn open_model<const WORDS: usize>(
+    State(state): State<Arc<AppState<WORDS>>>,
+    Json(req): Json<ModelRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    bump(&state);
+    if job_active(&state) {
+        return Err((StatusCode::CONFLICT, "a job is running; stop it first".into()));
+    }
+    let name = sanitize_model_name(req.name.as_deref().unwrap_or("default"));
+    let path = state.model_path(&name);
+    let (graph, header) = load_hsg::<WORDS>(&path)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("cannot open {name}: {e}")))?;
+    let nodes = graph.node_count();
+    let edges = graph.edge_count();
+    *state.label.lock() = header.label.clone();
+    *state.model.lock() = name.clone();
+    state.replace_engine(graph);
+    Ok(Json(serde_json::json!({
+        "model": name,
+        "label": header.label,
+        "nodes": nodes,
+        "edges": edges,
+    })))
+}
+
+async fn rename_model<const WORDS: usize>(
+    State(state): State<Arc<AppState<WORDS>>>,
+    Json(req): Json<ModelRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    bump(&state);
+    if job_active(&state) {
+        return Err((StatusCode::CONFLICT, "a job is running; stop it first".into()));
+    }
+    let old = sanitize_model_name(req.name.as_deref().unwrap_or(""));
+    let new = sanitize_model_name(req.new_name.as_deref().unwrap_or(""));
+    let old_path = state.model_path(&old);
+    let new_path = state.model_path(&new);
+    if old_path == new_path {
+        return Ok(Json(serde_json::json!({ "model": new })));
+    }
+    std::fs::rename(&old_path, &new_path)
+        .map_err(|e| (StatusCode::NOT_FOUND, format!("cannot rename {old}: {e}")))?;
+    let _ = save_hsg(&state.engine().graph, &new_path, &new);
+    if *state.model.lock() == old {
+        *state.model.lock() = new.clone();
+        *state.label.lock() = new.clone();
+    }
+    Ok(Json(serde_json::json!({ "model": new })))
+}
+
+async fn delete_model<const WORDS: usize>(
+    State(state): State<Arc<AppState<WORDS>>>,
+    Json(req): Json<ModelRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    bump(&state);
+    let name = sanitize_model_name(req.name.as_deref().unwrap_or(""));
+    if name == "default" {
+        return Err((StatusCode::BAD_REQUEST, "the default model cannot be deleted".into()));
+    }
+    let path = state.model_path(&name);
+    std::fs::remove_file(&path)
+        .map_err(|e| (StatusCode::NOT_FOUND, format!("cannot delete {name}: {e}")))?;
+    let deleted_current = *state.model.lock() == name;
+    Ok(Json(serde_json::json!({ "deleted": name, "was_current": deleted_current })))
+}
+
+// ---------------------------------------------------------------------------
+// Background jobs (train / crawl) with pause, resume and stop
+// ---------------------------------------------------------------------------
+
+fn job_active<const WORDS: usize>(state: &AppState<WORDS>) -> bool {
+    match state.job.lock().as_ref() {
+        Some(j) => {
+            let ph = j.phase.lock().clone();
+            ph == "running" || ph == "paused" || ph == "stopping"
+        }
+        None => false,
+    }
+}
+
+fn job_guard<const WORDS: usize>(state: &AppState<WORDS>) -> Result<(), (StatusCode, String)> {
+    let mut slot = state.job.lock();
+    match slot.as_ref() {
+        Some(j) => {
+            let phase = j.phase.lock().clone();
+            if phase == "running" || phase == "paused" || phase == "stopping" {
+                Err((StatusCode::CONFLICT, "a job is already running".into()))
+            } else {
+                *slot = None;
+                Ok(())
+            }
+        }
+        None => Ok(()),
+    }
+}
+
+async fn job_status<const WORDS: usize>(
+    State(state): State<Arc<AppState<WORDS>>>,
+) -> Json<serde_json::Value> {
+    bump(&state);
+    let snap = match state.job.lock().as_ref() {
+        Some(j) => j.snapshot(),
+        None => serde_json::json!({ "phase": "idle" }),
+    };
+    Json(snap)
+}
+
+async fn job_pause<const WORDS: usize>(
+    State(state): State<Arc<AppState<WORDS>>>,
+) -> Json<serde_json::Value> {
+    bump(&state);
+    if let Some(j) = state.job.lock().as_ref() {
+        j.ctl.pause();
+        if *j.phase.lock() == "running" {
+            *j.phase.lock() = "paused".into();
+        }
+        return Json(j.snapshot());
+    }
+    Json(serde_json::json!({ "phase": "idle" }))
+}
+
+async fn job_resume<const WORDS: usize>(
+    State(state): State<Arc<AppState<WORDS>>>,
+) -> Json<serde_json::Value> {
+    bump(&state);
+    if let Some(j) = state.job.lock().as_ref() {
+        j.ctl.resume();
+        if *j.phase.lock() == "paused" {
+            *j.phase.lock() = "running".into();
+        }
+        return Json(j.snapshot());
+    }
+    Json(serde_json::json!({ "phase": "idle" }))
+}
+
+async fn job_stop<const WORDS: usize>(
+    State(state): State<Arc<AppState<WORDS>>>,
+) -> Json<serde_json::Value> {
+    bump(&state);
+    if let Some(j) = state.job.lock().as_ref() {
+        j.ctl.stop();
+        let mut ph = j.phase.lock();
+        if *ph == "running" || *ph == "paused" {
+            *ph = "stopping".into();
+        }
+        drop(ph);
+        return Json(j.snapshot());
+    }
+    Json(serde_json::json!({ "phase": "idle" }))
+}
+
+async fn train_start<const WORDS: usize>(
+    State(state): State<Arc<AppState<WORDS>>>,
+    Json(req): Json<TrainRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    bump(&state);
+    job_guard(&state)?;
+    let text = match &req.file {
+        Some(path) => std::fs::read_to_string(path)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("cannot read {path}: {e}")))?,
+        None => req.text.clone(),
+    };
+    if text.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "empty training text".into()));
+    }
+    let job = Arc::new(Job::new("train", format!("training on {} chars", text.len())));
+    *state.job.lock() = Some(job.clone());
+    let engine = state.engine();
+    let st = state.clone();
+    let job2 = job.clone();
+    let cfg = IngestConfig {
+        threads: req.threads,
+        chunk_tokens: req.chunk.max(256),
+    };
+    tokio::task::spawn_blocking(move || {
+        let (report, stopped) =
+            crate::ingest::ingest_text_controlled(&engine.graph, &text, &cfg, &job2.ctl);
+        if stopped {
+            *job2.message.lock() = "stopped early (partial progress kept)".into();
+        }
+        *job2.result.lock() = Some(serde_json::json!({
+            "tokens": report.tokens,
+            "chunks": report.chunks,
+            "nodes": engine.graph.node_count(),
+            "edges": engine.graph.edge_count(),
+            "elapsed_ms": report.elapsed_ms,
+        }));
+        st.autosave_current();
+        *job2.phase.lock() = "done".into();
+    });
+    Ok(Json(job.snapshot()))
+}
+
+async fn crawl_start<const WORDS: usize>(
+    State(state): State<Arc<AppState<WORDS>>>,
+    Json(req): Json<CrawlRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    bump(&state);
+    job_guard(&state)?;
+    let cfg = crawl_config_from(req);
+    let job = Arc::new(Job::new("crawl", format!("crawling up to {} pages", cfg.max_pages)));
+    job.ctl.set_total(cfg.max_pages as u64);
+    *state.job.lock() = Some(job.clone());
+    let engine = state.engine();
+    let st = state.clone();
+    let job2 = job.clone();
+    tokio::task::spawn_blocking(move || {
+        let report = crate::web::crawl_controlled(&engine.graph, &cfg, Some(&job2.ctl));
+        *job2.result.lock() = Some(serde_json::json!({
+            "pages_fetched": report.pages_fetched,
+            "pages_failed": report.pages_failed,
+            "robots_blocked": report.robots_blocked,
+            "links_queued": report.links_queued,
+            "tokens_ingested": report.tokens_ingested,
+            "visited_total": report.visited_total,
+            "frontier_remaining": report.frontier_remaining,
+            "stopped_reason": report.stopped_reason,
+            "nodes": engine.graph.node_count(),
+            "edges": engine.graph.edge_count(),
+        }));
+        st.autosave_current();
+        *job2.phase.lock() = "done".into();
+    });
+    Ok(Json(job.snapshot()))
+}
+
 async fn graph<const WORDS: usize>(
     State(state): State<Arc<AppState<WORDS>>>,
     Query(q): Query<GraphQuery>,

@@ -613,6 +613,16 @@ fn write_corpus_page(dir: &Path, url: &str, text: &str) -> std::io::Result<()> {
 }
 /// Run a bounded, polite crawl and train the graph on every fetched page.
 pub fn crawl<const WORDS: usize>(graph: &SparseGraph<WORDS>, cfg: &CrawlConfig) -> CrawlReport {
+    crawl_controlled(graph, cfg, None)
+}
+
+/// Like [`crawl`] but polls an optional [`Control`] before each page so a
+/// long crawl can be paused or stopped; the frontier is still saved on exit.
+pub fn crawl_controlled<const WORDS: usize>(
+    graph: &SparseGraph<WORDS>,
+    cfg: &CrawlConfig,
+    ctl: Option<&crate::job::Control>,
+) -> CrawlReport {
     let started = Instant::now();
     let mut report = CrawlReport::default();
     let ua_token = cfg
@@ -646,7 +656,16 @@ pub fn crawl<const WORDS: usize>(graph: &SparseGraph<WORDS>, cfg: &CrawlConfig) 
     let mut last_hit: HashMap<String, Instant> = HashMap::new();
     let mut consecutive_failures = 0usize;
     let mut pages_done = 0usize;
+    if let Some(c) = ctl {
+        c.set_total(cfg.max_pages as u64);
+    }
     while pages_done < cfg.max_pages {
+        if let Some(c) = ctl {
+            if c.wait_if_paused() {
+                report.stopped_reason = "stopped".into();
+                break;
+            }
+        }
         let Some(item) = queue.pop_front() else {
             report.stopped_reason = "frontier_empty".into();
             break;
@@ -703,6 +722,9 @@ pub fn crawl<const WORDS: usize>(graph: &SparseGraph<WORDS>, cfg: &CrawlConfig) 
                 consecutive_failures = 0;
                 visited.insert(item.url.clone());
                 pages_done += 1;
+                if let Some(c) = ctl {
+                    c.add(1);
+                }
                 report.pages_fetched += 1;
                 report.bytes_downloaded += body.len() as u64;
                 let text = if final_url.path().ends_with(".txt") {

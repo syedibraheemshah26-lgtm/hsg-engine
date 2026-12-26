@@ -9,6 +9,7 @@ pub mod dream;
 pub mod graph;
 pub mod hypervector;
 pub mod ingest;
+pub mod job;
 pub mod lsh;
 pub mod memory;
 pub mod persist;

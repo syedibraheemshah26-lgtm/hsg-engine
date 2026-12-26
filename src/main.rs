@@ -14,6 +14,12 @@ struct Args {
     /// Start the dashboard + REST/WS server on --port.
     #[arg(long, default_value_t = false)]
     serve: bool,
+    /// Directory holding named `.hsg` models for the dashboard (default: models).
+    #[arg(long, default_value = "models")]
+    models_dir: PathBuf,
+    /// Name of the model to open/save from the dashboard (default: default).
+    #[arg(long, default_value = "default")]
+    model: String,
     /// Bit width: 1024, 2048, 4096.
     #[arg(long, default_value_t = 2048)]
     bits: usize,
@@ -119,7 +125,35 @@ fn run<const WORDS: usize>(args: &Args, cfg: &ThinkConfig) {
                 std::process::exit(1);
             }
         },
-        None => Engine::<WORDS>::new(0x4853_472D_454E_4749),
+        None => {
+            // `--serve` resumes the selected model from --models-dir when it exists.
+            let auto = if args.serve {
+                let p = args
+                    .models_dir
+                    .join(format!("{}.hsg", hsg_engine::server::sanitize_model_name(&args.model)));
+                if p.exists() { Some(p) } else { None }
+            } else {
+                None
+            };
+            match auto {
+                Some(path) => match load_hsg::<WORDS>(&path) {
+                    Ok((graph, _header)) => {
+                        eprintln!(
+                            "resumed model {} -> {} nodes / {} edges",
+                            path.display(),
+                            graph.node_count(),
+                            graph.edge_count()
+                        );
+                        Engine { graph }
+                    }
+                    Err(e) => {
+                        eprintln!("could not resume {}: {e} (starting empty)", path.display());
+                        Engine::<WORDS>::new(0x4853_472D_454E_4749)
+                    }
+                },
+                None => Engine::<WORDS>::new(0x4853_472D_454E_4749),
+            }
+        }
     };
     if let Some(train) = &args.train {
         let text = std::fs::read_to_string(train).unwrap_or_else(|_| train.clone());
@@ -242,11 +276,11 @@ fn run<const WORDS: usize>(args: &Args, cfg: &ThinkConfig) {
         }
     }
     if args.serve {
-        let state = std::sync::Arc::new(hsg_engine::server::AppState::new(
-            engine,
-            args.ram_mb * 1024 * 1024,
-            "cli",
-        ));
+        let state = std::sync::Arc::new(
+            hsg_engine::server::AppState::new(engine, args.ram_mb * 1024 * 1024, &args.model)
+                .with_models_dir(args.models_dir.clone())
+                .with_model(args.model.clone()),
+        );
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
         if let Err(e) = rt.block_on(hsg_engine::server::serve::<WORDS>(state, args.port)) {
             eprintln!("server error: {e}");

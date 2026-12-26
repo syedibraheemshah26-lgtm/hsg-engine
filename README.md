@@ -37,7 +37,7 @@ matrix multiplication and backpropagation with:
   breaker, resumable frontier file, and on-disk corpus + `index.tsv`.
 ## Usage
 ```bash
-cargo test                         # 91 tests (51 unit + 5 m1 + 8 m2 + 8 m3 + 7 m4 + 6 m5)
+cargo test                         # 93 tests (53 unit + 5 m1 + 8 m2 + 8 m3 + 7 m4 + 6 m5 + 6 m6)
 cargo run --release -- --serve --port 8080
 ```
 One-shot CLI demos:
@@ -82,6 +82,17 @@ cargo run --release -- --train corpus.txt --serve --port 8080
 | `/api/save` | POST | `{path, label}` -> `.hsg` snapshot |
 | `/api/load` | POST | `{path}` -> swap in a loaded graph |
 | `/api/crawl` | POST | `{seeds, allowed_hosts, max_pages, max_depth, delay_ms, frontier_path, corpus_dir}` -> crawl + train |
+| `/api/models` | GET | list `.hsg` models in `--models-dir` + the currently open one |
+| `/api/models/new` | POST | `{name}` -> create an empty model and open it |
+| `/api/models/open` | POST | `{name}` -> load a model and swap the live graph |
+| `/api/models/rename` | POST | `{name, new_name}` -> rename the model file |
+| `/api/models/delete` | POST | `{name}` -> delete a model file (not `default`) |
+| `/api/train/start` | POST | `{text|file, threads, chunk, consolidate, dream}` -> start a background training job |
+| `/api/crawl/start` | POST | same body as `/api/crawl` -> start a background crawl job |
+| `/api/job` | GET | active/last job: `{id, kind, phase, progress:{done,total}, message, result}` |
+| `/api/job/pause` | POST | pause the running job (it blocks between chunks/pages) |
+| `/api/job/resume` | POST | resume a paused job |
+| `/api/job/stop` | POST | stop the job early (partial progress kept and autosaved) |
 | `/api/graph` | GET | `?limit=&depth=&token=&allow_synthetic=` node/edge sample |
 | `/api/node` | GET | `?token=<node id>` node + incoming/outgoing edges |
 | `/ws` | WS | streams `{type:"stats",...}` frames; accepts `ping`/`status` |
@@ -122,6 +133,25 @@ Safety properties (defaults, all enforced in `src/web.rs`):
   dir (`<hash>.txt` + `index.tsv`) so the dataset grows across runs.
 - **Read-only** — GET only, no cookies, no script execution, no POST bodies.
 
+## Dashboard (friendly UI)
+
+```bash
+# open the dashboard; it resumes models/<model>.hsg if it exists
+cargo run --release -- --serve --port 8080 --models-dir models --model default
+```
+
+- **Chat-style page** — one prompt box, one answer box. `think` (0-5) and
+  `creativity` (0-1000) are small inputs beside it; no tabs to hunt through.
+- **Live stats bar** — nodes, edges, words, observed/dreamt edges, model size
+  and RAM, refreshed from `/api/status` and the `/ws` stream.
+- **One-click training** — the *Train / Crawl* drawer starts background jobs;
+  a progress bar at the top has **Pause / Resume / Stop**. Partial progress is
+  kept and the model autosaves when a job ends.
+- **Model library (sidebar)** — `+ New model` creates a fresh `.hsg`; click a
+  model to open it, `rename` to rename, `×` to delete. Models live in
+  `--models-dir` (default `models/`), so you choose where they are stored.
+- **Explore card** — analogy solver, consolidate, dream, prune.
+
 ## Layout
 | File | Purpose |
 |---|---|
@@ -137,9 +167,11 @@ Safety properties (defaults, all enforced in `src/web.rs`):
 | `src/persist.rs` | `.hsg` binary save/load + cold-edge spill log |
 | `src/analogy.rs` | HDC role-filler bind/unbind, XOR vector analogies, relation transfer |
 | `src/dream.rs` | Gated dream cycle: synthetic bridges between structural twins |
-| `src/server.rs` | axum router: REST `/api/*`, WebSocket `/ws`, embedded assets |
+| `src/server.rs` | axum router: REST `/api/*`, WebSocket `/ws`, embedded assets, model library, job control |
+| `src/job.rs` | shared pause/resume/stop + progress primitives for background jobs |
 | `src/web.rs` | safe polite crawler: robots.txt, allowlist, SSRF guard, HTML extraction, frontier |
 | `tests/milestone5.rs` | M5 acceptance tests (safety defaults, robots, extraction, links, resume) |
+| `tests/milestone6.rs` | M6 acceptance tests (model library, background jobs, pause/stop) |
 | `assets/index.html` | dark-mode dashboard (embedded via rust-embed) |
 | `tests/milestone1.rs` | M1 acceptance tests (recall, multi-hop, symbolic, gating) |
 | `tests/milestone2.rs` | M2 acceptance tests (parallel, consolidate, prune, persistence) |
