@@ -133,6 +133,31 @@ Safety properties (defaults, all enforced in `src/web.rs`):
   dir (`<hash>.txt` + `index.tsv`) so the dataset grows across runs.
 - **Read-only** — GET only, no cookies, no script execution, no POST bodies.
 
+## The `hsg` shortcut
+
+One-time setup on Windows, from the repo root:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install-hsg.ps1
+```
+
+That writes `hsg.cmd` into a directory already on your PATH (`%USERPROFILE%`
+here) and points it at `scripts\hsg.ps1`. After that:
+
+```powershell
+hsg                # pull latest, rebuild, serve http://127.0.0.1:8080
+hsg -Port 8099     # different port
+hsg -Model physics # open a named model
+hsg -NoPull        # skip the git pull
+hsg -NoOpen        # don't open a browser
+```
+
+What `hsg` does each run: `git pull --ff-only` on the repo, `cargo build
+--release` (a no-op takes ~1s when nothing changed), then
+`hsg-engine --serve --port <port> --models-dir models`. If a server is already
+answering on that port it just prints the URL and opens it; if the pull brought
+new commits it restarts that server so the update is picked up. Ctrl+C stops it.
+
 ## Dashboard (friendly UI)
 
 ```bash
@@ -173,6 +198,8 @@ cargo run --release -- --serve --port 8080 --models-dir models --model default
 | `tests/milestone5.rs` | M5 acceptance tests (safety defaults, robots, extraction, links, resume) |
 | `tests/milestone6.rs` | M6 acceptance tests (model library, background jobs, pause/stop) |
 | `assets/index.html` | dark-mode dashboard (embedded via rust-embed) |
+| `scripts/hsg.ps1` | `hsg` launcher: pull, build, serve |
+| `scripts/install-hsg.ps1` | one-time installer that puts `hsg` on PATH |
 | `tests/milestone1.rs` | M1 acceptance tests (recall, multi-hop, symbolic, gating) |
 | `tests/milestone2.rs` | M2 acceptance tests (parallel, consolidate, prune, persistence) |
 | `tests/milestone3.rs` | M3 acceptance tests (dream gating, bind/unbind, analogies) |
