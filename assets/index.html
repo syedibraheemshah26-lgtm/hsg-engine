@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>HSG-Engine ΓÇö Holographic Sparse Graph Engine</title>
+<style>
+  :root {
+    --bg: #0b0f17; --panel: #121826; --panel-2: #0f1420; --border: #1f2a3d;
+    --text: #dbe4f0; --muted: #7d8aa0; --accent: #6ea8fe; --accent-2: #38d39f;
+    --warn: #ffb454; --danger: #ff6b6b; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); }
+  body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+  header { display: flex; align-items: center; gap: 14px; padding: 14px 22px;
+    border-bottom: 1px solid var(--border); background: linear-gradient(180deg, #101624, #0b0f17); }
+  header h1 { font-size: 16px; margin: 0; letter-spacing: .3px; }
+  header .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--accent-2); box-shadow: 0 0 10px var(--accent-2); }
+  header .sub { color: var(--muted); font-size: 12px; margin-left: auto; font-family: var(--mono); }
+  main { display: grid; grid-template-columns: 340px 1fr; gap: 16px; padding: 16px 22px; max-width: 1400px; margin: 0 auto; }
+  @media (max-width: 980px) { main { grid-template-columns: 1fr; } }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
+  .panel h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 1.2px; color: var(--muted); margin: 0 0 10px 0; }
+  .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .stat { background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }
+  .stat .v { font-size: 20px; font-weight: 650; font-family: var(--mono); color: var(--accent); }
+  .stat .k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .8px; margin-top: 2px; }
+  .row { display: flex; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
+  input, textarea, select, button { font: inherit; color: var(--text); background: var(--panel-2);
+    border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
+  input:focus, textarea:focus, select:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  textarea { width: 100%; min-height: 86px; resize: vertical; font-family: var(--mono); font-size: 12px; }
+  button { background: #1c2940; cursor: pointer; border-color: #2b3d5c; }
+  button:hover { background: #24365a; }
+  button.primary { background: #2b5bb8; border-color: #3d74e0; }
+  button.primary:hover { background: #3468cf; }
+  .field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); flex: 1; min-width: 120px; }
+  .field input, .field select { width: 100%; }
+  .out { background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 12px;
+    font-family: var(--mono); font-size: 12px; white-space: pre-wrap; word-break: break-word; min-height: 54px; }
+  .out .ans { color: var(--accent-2); font-size: 14px; }
+  .tabs { display: flex; gap: 6px; margin-bottom: 12px; flex-wrap: wrap; }
+  .tab { padding: 6px 12px; border-radius: 8px; border: 1px solid var(--border); background: transparent;
+    color: var(--muted); font-size: 12px; cursor: pointer; }
+  .tab.active { background: #1c2940; color: var(--text); border-color: #2b3d5c; }
+  .hidden { display: none; }
+  .legend { display: flex; gap: 14px; font-size: 11px; color: var(--muted); margin-top: 8px; flex-wrap: wrap; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: middle; }
+  .log { font-family: var(--mono); font-size: 11px; color: var(--muted); max-height: 180px; overflow-y: auto; white-space: pre-wrap; }
+  .badge { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 10px; font-family: var(--mono); }
+  .badge.ok { background: #123b2e; color: var(--accent-2); }
+  .badge.warn { background: #3b2f14; color: var(--warn); }
+  #depthBars { width: 100%; height: 120px; margin-top: 10px; display: block; }
+</style>
+</head>
+<body>
+<header>
+  <span class="dot"></span>
+  <h1>HSG-Engine</h1>
+  <span class="badge ok" id="connBadge">connectingΓÇª</span>
+  <span class="sub" id="headerSub">Holographic Sparse Graph Engine</span>
+</header>
+<main>
+  <section>
+    <div class="panel">
+      <h2>Graph status</h2>
+      <div class="stats">
+        <div class="stat"><div class="v" id="sNodes">ΓÇô</div><div class="k">Nodes</div></div>
+        <div class="stat"><div class="v" id="sEdges">ΓÇô</div><div class="k">Edges</div></div>
+        <div class="stat"><div class="v" id="sTokens">ΓÇô</div><div class="k">Vocabulary</div></div>
+        <div class="stat"><div class="v" id="sBits">ΓÇô</div><div class="k">Bit width</div></div>
+        <div class="stat"><div class="v" id="sObs">ΓÇô</div><div class="k">Observed</div></div>
+        <div class="stat"><div class="v" id="sSyn">ΓÇô</div><div class="k">Synthetic</div></div>
+        <div class="stat"><div class="v" id="sBytes">ΓÇô</div><div class="k">Graph bytes</div></div>
+        <div class="stat"><div class="v" id="sRss">ΓÇô</div><div class="k">Process RSS</div></div>
+      </div>
+      <div class="legend">
+        <span><i style="background:#38d39f"></i>tokens (depth 0)</span>
+        <span><i style="background:#6ea8fe"></i>contexts (depth 1)</span>
+        <span><i style="background:#c3a6ff"></i>super-nodes (depth 2+)</span>
+      </div>
+      <canvas id="depthBars"></canvas>
+    </div>
+    <div class="panel" style="margin-top:16px">
+      <h2>Activity</h2>
+      <div class="log" id="log"></div>
+    </div>
+  </section>
+  <section>
+    <div class="tabs">
+      <button class="tab active" data-tab="think">Think</button>
+      <button class="tab" data-tab="train">Train</button>
+      <button class="tab" data-tab="consolidate">Consolidate</button>
+      <button class="tab" data-tab="dream">Dream</button>
+      <button class="tab" data-tab="analogy">Analogy</button>
+      <button class="tab" data-tab="ops">Prune / Save / Load</button>
+    </div>
+    <div class="panel tab-page" id="page-think">
+      <h2>Reasoning</h2>
+      <div class="row">
+        <div class="field" style="flex:2"><label>Prompt</label><input id="prompt" placeholder="Alice owns a redΓÇª" /></div>
+      </div>
+      <div class="row">
+        <div class="field"><label>Thinking steps (0ΓÇô5)</label><input id="steps" type="number" min="0" max="5" value="0" /></div>
+        <div class="field"><label>Creativity (0ΓÇô1000)</label><input id="creativity" type="number" min="0" max="1000" value="0" /></div>
+        <div class="field"><label>Max tokens</label><input id="maxTokens" type="number" min="1" max="512" value="32" /></div>
+      </div>
+      <div class="row"><button class="primary" id="btnThink">Think</button></div>
+      <div class="out" id="thinkOut">ΓÇö</div>
+    </div>
+    <div class="panel tab-page hidden" id="page-train">
+      <h2>Train</h2>
+      <div class="row">
+        <div class="field"><label>File path (optional, overrides text)</label><input id="trainFile" placeholder="C:\path\to\corpus.txt" /></div>
+      </div>
+      <textarea id="trainText" placeholder="Paste corpus text hereΓÇª"></textarea>
+      <div class="row">
+        <div class="field"><label>Threads (0 = auto)</label><input id="threads" type="number" min="0" value="0" /></div>
+        <div class="field"><label>Chunk tokens</label><input id="chunk" type="number" min="256" value="2048" /></div>
+        <label class="field" style="flex-direction:row;align-items:center;gap:6px"><input id="trainConsolidate" type="checkbox" /> consolidate</label>
+        <label class="field" style="flex-direction:row;align-items:center;gap:6px"><input id="trainDream" type="checkbox" /> dream</label>
+      </div>
+      <div class="row"><button class="primary" id="btnTrain">Train</button></div>
+      <div class="out" id="trainOut">ΓÇö</div>
+    </div>
+    <div class="panel tab-page hidden" id="page-consolidate">
+      <h2>Consolidate concepts</h2>
+      <p style="color:var(--muted);font-size:12px">Recursive structural clustering: tokens ΓåÆ depth-2 categories ΓåÆ depth-3 themes ΓåÆ depth-4 archetypes.</p>
+      <div class="row"><button class="primary" id="btnConsolidate">Run consolidation</button></div>
+      <div class="out" id="consolidateOut">ΓÇö</div>
+    </div>
+    <div class="panel tab-page hidden" id="page-dream">
+      <h2>Gated dream cycle</h2>
+      <p style="color:var(--muted);font-size:12px">Synthesizes capped <code>Synthetic</code> bridges between structural twin tokens. Observed facts are never modified; strict reasoning ignores these edges.</p>
+      <div class="row">
+        <div class="field"><label>Max bridges</label><input id="dreamMax" type="number" min="0" value="64" /></div>
+        <div class="field"><label>Twin overlap (ΓÇ░)</label><input id="dreamOverlap" type="number" min="0" max="1000" value="600" /></div>
+      </div>
+      <div class="row"><button class="primary" id="btnDream">Dream</button></div>
+      <div class="out" id="dreamOut">ΓÇö</div>
+    </div>
+    <div class="panel tab-page hidden" id="page-analogy">
+      <h2>Vector analogy <span style="color:var(--muted)">a : b :: c : ?</span></h2>
+      <div class="row">
+        <div class="field"><label>a</label><input id="anaA" placeholder="Alice" /></div>
+        <div class="field"><label>b</label><input id="anaB" placeholder="red" /></div>
+        <div class="field"><label>c</label><input id="anaC" placeholder="Bob" /></div>
+      </div>
+      <div class="row"><button class="primary" id="btnAnalogy">Solve</button></div>
+      <div class="out" id="analogyOut">ΓÇö</div>
+    </div>
+    <div class="panel tab-page hidden" id="page-ops">
+      <h2>Prune</h2>
+      <div class="row">
+        <div class="field"><label>Percent of RAM ceiling</label><input id="prunePct" type="number" min="1" max="100" value="50" /></div>
+        <div style="align-self:flex-end"><button class="primary" id="btnPrune">Prune</button></div>
+      </div>
+      <div class="out" id="pruneOut">ΓÇö</div>
+      <h2 style="margin-top:16px">Save</h2>
+      <div class="row">
+        <div class="field"><label>Path</label><input id="savePath" placeholder="model.hsg" /></div>
+        <div style="align-self:flex-end"><button id="btnSave">Save .hsg</button></div>
+      </div>
+      <h2 style="margin-top:16px">Load</h2>
+      <div class="row">
+        <div class="field"><label>Path</label><input id="loadPath" placeholder="model.hsg" /></div>
+        <div style="align-self:flex-end"><button id="btnLoad">Load .hsg</button></div>
+      </div>
+      <div class="out" id="opsOut">ΓÇö</div>
+    </div>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const logEl = $('log');
+function log(msg) {
+  const t = new Date().toLocaleTimeString();
+  logEl.textContent = `[${t}] ${msg}\n` + logEl.textContent;
+}
+async function post(path, body) {
+  const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.message || JSON.stringify(data) || r.statusText);
+  return data;
+}
+const fmtBytes = (b) => b >= 1e9 ? (b/1e9).toFixed(2)+' GB' : b >= 1e6 ? (b/1e6).toFixed(1)+' MB' : b >= 1e3 ? (b/1e3).toFixed(1)+' KB' : b+' B';
+document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => {
+  document.querySelectorAll('.tab').forEach(x => x.classList.remove('active'));
+  document.querySelectorAll('.tab-page').forEach(x => x.classList.add('hidden'));
+  t.classList.add('active');
+  $('page-' + t.dataset.tab).classList.remove('hidden');
+}));
+let lastDepth = [0,0,0,0,0];
+function applyStats(s) {
+  if (s.nodes != null) $('sNodes').textContent = s.nodes;
+  if (s.edges != null) $('sEdges').textContent = s.edges;
+  if (s.tokens != null) $('sTokens').textContent = s.tokens;
+  if (s.bits != null) $('sBits').textContent = s.bits;
+  if (s.observed_edges != null) $('sObs').textContent = s.observed_edges;
+  if (s.synthetic_edges != null) $('sSyn').textContent = s.synthetic_edges;
+  if (s.estimated_bytes != null) $('sBytes').textContent = fmtBytes(s.estimated_bytes);
+  if (s.rss_bytes != null) $('sRss').textContent = fmtBytes(s.rss_bytes);
+  if (s.depth_counts) { lastDepth = s.depth_counts; drawBars(); }
+  if (s.label || s.uptime_ms != null) {
+    $('headerSub').textContent = `label: ${s.label ?? 'default'} ┬╖ uptime ${Math.round((s.uptime_ms ?? 0)/1000)}s ┬╖ ${s.requests ?? 0} requests`;
+  }
+}
+async function refreshStatus() {
+  try { const r = await fetch('/api/status'); if (r.ok) applyStats(await r.json()); } catch (e) {}
+}
+let ws;
+function connectWS() {
+  ws = new WebSocket(`ws://${location.host}/ws`);
+  ws.onopen = () => { $('connBadge').textContent = 'live'; $('connBadge').className = 'badge ok'; };
+  ws.onclose = () => { $('connBadge').textContent = 'reconnectingΓÇª'; $('connBadge').className = 'badge warn'; setTimeout(connectWS, 1500); };
+  ws.onmessage = (ev) => {
+    try {
+      const m = JSON.parse(ev.data);
+      if (m.type === 'stats') applyStats({ ...m, label: undefined, tokens: undefined, bits: undefined });
+    } catch (e) {}
+  };
+}
+connectWS();
+refreshStatus();
+setInterval(refreshStatus, 3000);
+$('btnThink').onclick = async () => {
+  try {
+    const d = await post('/api/think', {
+      prompt: $('prompt').value,
+      thinking_steps: +$('steps').value,
+      creativity: +$('creativity').value,
+      max_tokens: +$('maxTokens').value,
+    });
+    $('thinkOut').innerHTML = `<span class="ans">${escapeHtml(d.answer || '(no answer)')}</span>\n` +
+      `<span style="color:var(--muted)">synthetic: ${d.trace?.used_synthetic ?? false} ┬╖ symbolic: ${d.trace?.symbolic?.kind ?? 'none'}</span>`;
+    log(`think "${$('prompt').value}" -> ${d.answer}`);
+  } catch (e) { $('thinkOut').textContent = 'error: ' + e.message; }
+};
+$('btnTrain').onclick = async () => {
+  $('trainOut').textContent = 'trainingΓÇª';
+  try {
+    const d = await post('/api/train', {
+      text: $('trainText').value,
+      file: $('trainFile').value || null,
+      threads: +$('threads').value,
+      chunk: +$('chunk').value,
+      consolidate: $('trainConsolidate').checked,
+      dream: $('trainDream').checked,
+    });
+    $('trainOut').textContent = JSON.stringify(d, null, 2);
+    log(`trained ${d.tokens} tokens -> ${d.nodes} nodes / ${d.edges} edges`);
+    refreshStatus();
+  } catch (e) { $('trainOut').textContent = 'error: ' + e.message; }
+};
+$('btnConsolidate').onclick = async () => {
+  try {
+    const d = await post('/api/consolidate', {});
+    $('consolidateOut').textContent = JSON.stringify(d, null, 2);
+    log(`consolidated ${d.created} super-nodes`);
+    refreshStatus();
+  } catch (e) { $('consolidateOut').textContent = 'error: ' + e.message; }
+};
+$('btnDream').onclick = async () => {
+  try {
+    const d = await post('/api/dream', { max_bridges: +$('dreamMax').value, twin_overlap_permille: +$('dreamOverlap').value });
+    $('dreamOut').textContent = JSON.stringify(d, null, 2);
+    log(`dream: ${d.bridges_created} bridges from ${d.twin_pairs} twin pairs`);
+    refreshStatus();
+  } catch (e) { $('dreamOut').textContent = 'error: ' + e.message; }
+};
+$('btnAnalogy').onclick = async () => {
+  try {
+    const d = await post('/api/analogy', { a: $('anaA').value, b: $('anaB').value, c: $('anaC').value });
+    $('analogyOut').innerHTML = `<span class="ans">${escapeHtml(d.answer ?? '(none)')}</span>\n` +
+      `<span style="color:var(--muted)">distance ${d.distance} ┬╖ confidence ${d.confidence_permille}ΓÇ░</span>`;
+    log(`analogy -> ${d.answer}`);
+  } catch (e) { $('analogyOut').textContent = 'error: ' + e.message; }
+};
+$('btnPrune').onclick = async () => {
+  try {
+    const d = await post('/api/prune', { percent_of_ceiling: +$('prunePct').value });
+    $('pruneOut').textContent = JSON.stringify(d, null, 2);
+    log(`pruned ${d.edges_removed} edges / ${d.nodes_removed} nodes`);
+    refreshStatus();
+  } catch (e) { $('pruneOut').textContent = 'error: ' + e.message; }
+};
+$('btnSave').onclick = async () => {
+  try {
+    const d = await post('/api/save', { path: $('savePath').value });
+    $('opsOut').textContent = JSON.stringify(d, null, 2);
+    log(`saved ${d.saved}`);
+  } catch (e) { $('opsOut').textContent = 'error: ' + e.message; }
+};
+$('btnLoad').onclick = async () => {
+  try {
+    const d = await post('/api/load', { path: $('loadPath').value });
+    $('opsOut').textContent = JSON.stringify(d, null, 2);
+    log(`loaded ${d.loaded} (${d.nodes} nodes / ${d.edges} edges)`);
+    refreshStatus();
+  } catch (e) { $('opsOut').textContent = 'error: ' + e.message; }
+};
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function drawBars() {
+  const c = $('depthBars');
+  const ctx = c.getContext('2d');
+  const w = c.width = c.clientWidth * devicePixelRatio;
+  const h = c.height = c.clientHeight * devicePixelRatio;
+  ctx.clearRect(0, 0, w, h);
+  const colors = ['#38d39f', '#6ea8fe', '#c3a6ff', '#c3a6ff', '#c3a6ff'];
+  const labels = ['tok', 'ctx', 'd2', 'd3', 'd4'];
+  const max = Math.max(1, ...lastDepth);
+  const bw = w / 5;
+  for (let i = 0; i < 5; i++) {
+    const v = lastDepth[i] || 0;
+    const bh = (v / max) * (h - 28);
+    ctx.fillStyle = colors[i];
+    ctx.fillRect(i * bw + bw * 0.2, h - bh - 20, bw * 0.6, bh);
+    ctx.fillStyle = '#7d8aa0';
+    ctx.font = `${11 * devicePixelRatio}px monospace`;
+    ctx.textAlign = 'center';
+    ctx.fillText(`${labels[i]}:${v}`, i * bw + bw / 2, h - 6);
+  }
+}
+window.addEventListener('resize', drawBars);
+drawBars();
+</script>
+</body>
+</html>

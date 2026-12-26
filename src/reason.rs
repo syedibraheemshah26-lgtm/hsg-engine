@@ -43,14 +43,14 @@ impl Default for ThinkConfig {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct HopTrace {
     pub step: u32,
     pub activated: Vec<(NodeId, String, u32)>,
     pub used_synthetic: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct ThoughtTrace {
     pub prompt: String,
     pub symbolic: Option<SymbolicTrigger>,

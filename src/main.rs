@@ -8,9 +8,12 @@ use std::path::PathBuf;
 #[derive(Parser, Debug)]
 #[command(name = "hsg-engine", about = "Holographic Sparse Graph Engine")]
 struct Args {
-    /// Port for the web UI (server arrives in Milestone 4).
+    /// Port for the web UI (Milestone 4).
     #[arg(long, default_value_t = 8080)]
     port: u16,
+    /// Start the dashboard + REST/WS server on --port.
+    #[arg(long, default_value_t = false)]
+    serve: bool,
     /// Bit width: 1024, 2048, 4096.
     #[arg(long, default_value_t = 2048)]
     bits: usize,
@@ -178,5 +181,15 @@ fn run<const WORDS: usize>(args: &Args, cfg: &ThinkConfig) {
             eprintln!("[creative] answer used synthetic dream bridges");
         }
     }
-    eprintln!("hsg-engine listening port {} (UI arrives in Milestone 4)", args.port);
+    if args.serve {
+        let state = std::sync::Arc::new(hsg_engine::server::AppState::new(
+            engine,
+            args.ram_mb * 1024 * 1024,
+            "cli",
+        ));
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        if let Err(e) = rt.block_on(hsg_engine::server::serve::<WORDS>(state, args.port)) {
+            eprintln!("server error: {e}");
+        }
+    }
 }

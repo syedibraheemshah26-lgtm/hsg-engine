@@ -16,8 +16,10 @@ matrix multiplication and backpropagation with:
 - **Creativity / resonance slider**: `creativity = 0.0` is strict factual
   (no synthetic edges, no bit-jitter, top-1); `> 0.0` unlocks controlled
   bit-jitter and synthetic dream bridges.
+- **Embedded dashboard + REST/WS server** (axum): dark-mode UI compiled into
+  the binary, live graph stats over WebSocket, REST API for every engine op.
 ## Status
-**Milestones 1, 2 and 3 complete.**
+**Milestones 1-4 complete.**
 - Milestone 1: core engine, LSH graph, System-2 reasoning, symbolic triggers,
   acceptance tests.
 - Milestone 2: rayon multi-threaded ingestion (deterministic, chunk-boundary
@@ -31,8 +33,8 @@ matrix multiplication and backpropagation with:
 - Milestone 4: axum REST/WS server + embedded dark-mode dashboard on :8080.
 ## Usage
 ```bash
-cargo test                         # 62 tests (41 unit + 5 m1 + 8 m2 + 8 m3)
-cargo run --release -- --port 8080
+cargo test                         # 69 tests (41 unit + 5 m1 + 8 m2 + 8 m3 + 7 m4)
+cargo run --release -- --serve --port 8080
 ```
 One-shot CLI demos:
 ```bash
@@ -44,23 +46,40 @@ cargo run -- --prompt "12 * 7"
 ```
 Milestone 2 flags:
 ```bash
-# parallel ingest + consolidate + save snapshot
 cargo run --release -- --train corpus.txt --threads 8 --chunk 4096 \
     --consolidate --save model.hsg
-# load a snapshot, prune to 50% of a 256 MB ceiling, then answer
 cargo run --release -- --load model.hsg --ram-mb 256 --prune-percent 50 \
     --prompt "Alice owns a red"
 ```
 Milestone 3 flags:
 ```bash
-# gated dream cycle: synthesize synthetic bridges between twin tokens
 cargo run -- --train corpus.txt --dream --dream-bridges 64
-# exact XOR vector analogy a : b :: c : ?
 cargo run -- --train corpus.txt --analogy "Alice,Alice,Alice"
-# creative reasoning that may traverse synthetic bridges (strict = 0)
 cargo run -- --train corpus.txt --prompt "Alice owns a red" \
     --thinking-steps 3 --creativity 800
 ```
+Milestone 4 ΓÇö dashboard + API:
+```bash
+# start the server (dashboard at http://127.0.0.1:8080)
+cargo run --release -- --serve --port 8080
+# preload a corpus and serve
+cargo run --release -- --train corpus.txt --serve --port 8080
+```
+| Endpoint | Method | Purpose |
+|---|---|---|
+| `/` | GET | embedded dark-mode dashboard |
+| `/api/status` | GET | nodes/edges/depth/bytes/RSS/label/uptime |
+| `/api/train` | POST | `{text|file, threads, chunk, consolidate, dream}` |
+| `/api/think` | POST | `{prompt, thinking_steps, creativity, max_tokens}` -> answer + trace |
+| `/api/analogy` | POST | `{a,b,c}` -> `a : b :: c : ?` |
+| `/api/consolidate` | POST | recursive super-node consolidation |
+| `/api/dream` | POST | `{max_bridges, twin_overlap_permille}` |
+| `/api/prune` | POST | `{percent_of_ceiling | target_bytes}` |
+| `/api/save` | POST | `{path, label}` -> `.hsg` snapshot |
+| `/api/load` | POST | `{path}` -> swap in a loaded graph |
+| `/api/graph` | GET | `?limit=&depth=&token=&allow_synthetic=` node/edge sample |
+| `/api/node` | GET | `?token=<node id>` node + incoming/outgoing edges |
+| `/ws` | WS | streams `{type:"stats",...}` frames; accepts `ping`/`status` |
 ## Layout
 | File | Purpose |
 |---|---|
@@ -76,6 +95,9 @@ cargo run -- --train corpus.txt --prompt "Alice owns a red" \
 | `src/persist.rs` | `.hsg` binary save/load + cold-edge spill log |
 | `src/analogy.rs` | HDC role-filler bind/unbind, XOR vector analogies, relation transfer |
 | `src/dream.rs` | Gated dream cycle: synthetic bridges between structural twins |
+| `src/server.rs` | axum router: REST `/api/*`, WebSocket `/ws`, embedded assets |
+| `assets/index.html` | dark-mode dashboard (embedded via rust-embed) |
 | `tests/milestone1.rs` | M1 acceptance tests (recall, multi-hop, symbolic, gating) |
 | `tests/milestone2.rs` | M2 acceptance tests (parallel, consolidate, prune, persistence) |
 | `tests/milestone3.rs` | M3 acceptance tests (dream gating, bind/unbind, analogies) |
+| `tests/milestone4.rs` | M4 acceptance tests (dashboard, REST surface, WS, save/load) |

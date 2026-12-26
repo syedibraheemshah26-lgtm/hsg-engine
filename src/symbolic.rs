@@ -4,7 +4,7 @@
 //! sub-expression to this evaluator instead of guessing statistically. The
 //! result is exact by construction and is injected as a hypervector.
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub enum SymbolicTrigger {
     Arithmetic { expr: String, result: String },
     Comparison { expr: String, result: bool },

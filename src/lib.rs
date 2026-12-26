@@ -13,6 +13,7 @@ pub mod lsh;
 pub mod memory;
 pub mod persist;
 pub mod reason;
+pub mod server;
 pub mod symbolic;
 pub mod tokenizer;
 
