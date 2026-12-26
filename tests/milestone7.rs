@@ -278,3 +278,56 @@ fn m7_t8_context_resets_at_sentence_breaks() {
     assert!(hsg_engine::graph::ends_sentence("."));
     assert!(!hsg_engine::graph::ends_sentence("car"));
 }
+#[test]
+fn m7_t9_cross_sentence_prompt_uses_the_preceding_sentence() {
+    // Training indexes both fingerprints: a prompt that spans a sentence break
+    // keys on the full window, so the preceding sentence disambiguates two
+    // sentences that share the same wording.
+    let engine = Engine::<32>::new(0x4853_472D_454E_4749);
+    let cfg = IngestConfig { threads: 0, chunk_tokens: 2048 };
+    ingest_text(
+        &engine.graph,
+        "Alice owns a red car. The door is locked.\nBob owns a blue bike. The door is open.\n",
+        &cfg,
+    );
+    let think = ThinkConfig {
+        thinking_steps: 0,
+        creativity_permille: 0,
+        max_tokens: 6,
+        ..Default::default()
+    };
+    assert_eq!(engine.think("The door is", &think).0, "locked.");
+    assert_eq!(engine.think("Alice owns a red car. The door is", &think).0, "locked.");
+    assert_eq!(engine.think("Bob owns a blue bike. The door is", &think).0, "open.");
+    // Short prompts inside a sentence keep using the sentence-local key.
+    assert!(engine.think("Alice owns a", &think).0.starts_with("red"));
+    assert!(engine.think("Bob owns a blue", &think).0.starts_with("bike"));
+}
+#[test]
+fn m7_t10_cooccurrence_stops_at_absorbed_period_tokens() {
+    let engine = Engine::<32>::new(7);
+    engine.train_text(
+        "The dashboard listens on port 8080. Alice owns a red car.",
+    );
+    let port = *engine.graph.token_map.get("port").unwrap();
+    let num = *engine.graph.token_map.get("8080.").unwrap();
+    let alice = *engine.graph.token_map.get("Alice").unwrap();
+    let observed = hsg_engine::graph::EdgeType::Observed;
+    // "port" still co-occurs with the number token that carries the period ...
+    assert!(engine.graph.edge_weight(port, num, observed) > 0);
+    // ... but the next sentence does not co-occur across that break.
+    assert_eq!(engine.graph.edge_weight(num, alice, observed), 0);
+}
+#[test]
+fn m7_t11_punctuation_only_prompt_does_not_match_a_context_node() {
+    let engine = Engine::<32>::new(7);
+    engine.train_text("Alice owns a red car.");
+    let think = ThinkConfig {
+        thinking_steps: 0,
+        creativity_permille: 0,
+        max_tokens: 6,
+        ..Default::default()
+    };
+    let (_, trace) = engine.think(".", &think);
+    assert!(trace.hops.is_empty(), "punctuation prompt should not hit a context node");
+}

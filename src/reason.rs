@@ -132,6 +132,11 @@ impl<const WORDS: usize> Engine<WORDS> {
     /// Find the depth-1 context node whose vector best matches `q` within the
     /// context match radius.
     fn best_context_node(&self, q: &HyperVector<WORDS>) -> Option<(NodeId, u32)> {
+        // An empty fingerprint (e.g. a prompt that is only punctuation) must
+        // never match a context node by falling inside the radius.
+        if q.popcount() == 0 {
+            return None;
+        }
         let radius = crate::graph::context_match_radius::<WORDS>();
         for (id, dist) in self.graph.top_k(q, 64) {
             if dist > radius {
@@ -201,13 +206,28 @@ impl<const WORDS: usize> Engine<WORDS> {
         trace: Option<&mut ThoughtTrace>,
     ) -> Vec<(NodeId, u64)> {
         let mut trace = trace;
-        // Sentence-local fingerprint first (matches training keys), then the
-        // legacy full-window fingerprint for models trained before the reset.
+        // Training indexes both fingerprints. A prompt that spans a sentence
+        // break uses the full window (it carries the preceding sentence, which
+        // disambiguates); a prompt inside one sentence uses the sentence-local
+        // key. Each falls back to the other so legacy and sentence-only
+        // models both resolve.
         let q_sentence = self.sentence_context_vector(tokens);
         let q_legacy = self.context_vector(tokens);
-        let found = match self.best_context_node(&q_sentence) {
+        let w = crate::graph::CONTEXT_WINDOW.min(tokens.len());
+        let window = &tokens[tokens.len() - w..];
+        // A break strictly inside the trailing window means the prompt spans
+        // sentences: the preceding sentence is then part of the key.
+        let crosses_break = window[..window.len().saturating_sub(1)]
+            .iter()
+            .any(|t| crate::graph::ends_sentence(t));
+        let (first, second) = if crosses_break {
+            (&q_legacy, &q_sentence)
+        } else {
+            (&q_sentence, &q_legacy)
+        };
+        let found = match self.best_context_node(first) {
             Some(hit) => Some(hit),
-            None if q_legacy != q_sentence => self.best_context_node(&q_legacy),
+            None if second != first => self.best_context_node(second),
             None => None,
         };
         if let Some((ctx_node, _)) = found {

@@ -6,8 +6,9 @@
 //! already answer questions. Anything pasted or crawled later is additive.
 //!
 //! Kept short so the one-click path is fast. Context keys are sentence-local
-//! (the window resets at sentence breaks), so a prompt shorter than the
-//! 8-token window still matches the node built from its own sentence.
+//! (the window resets at sentence breaks) and the full 8-token window is also
+//! indexed, so a prompt shorter than the window still matches the node built
+//! from its own sentence.
 
 /// One-line facts: each sentence is standalone so its trailing context window
 /// is unique and its continuation is recallable.

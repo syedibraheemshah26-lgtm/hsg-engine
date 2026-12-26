@@ -40,13 +40,15 @@ matrix multiplication and backpropagation with:
 - Milestone 7: one-button training. **Train now** with no input trains on the
   built-in starter corpus (`src/starter.rs`) and runs consolidate + dream with
   the recommended defaults; advanced options are collapsed behind a toggle.
-- Milestone 7 follow-up: context keys are sentence-local. The rolling 8-token
-  context resets at sentence breaks during training and recall, so short
-  prompts match the node built from their own sentence; models trained before
-  this change still recall via the legacy full-window fallback.
+- Milestone 7 follow-up: context keys are sentence-local, and training also
+  indexes the full 8-token window. Short prompts match the node built from
+  their own sentence; prompts that span a sentence break use the full window
+  so the preceding sentence disambiguates. Co-occurrence no longer crosses a
+  number token that absorbed its period (e.g. 8080.). Models trained before
+  this change still recall via the legacy fallback.
 ## Usage
 ```bash
-cargo test                         # 101 tests (53 unit + 5 m1 + 8 m2 + 8 m3 + 7 m4 + 6 m5 + 6 m6 + 8 m7)
+cargo test                         # 104 tests (53 unit + 5 m1 + 8 m2 + 8 m3 + 7 m4 + 6 m5 + 6 m6 + 11 m7)
 cargo run --release -- --serve --port 8080
 ```
 One-shot CLI demos:

@@ -512,34 +512,67 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
             context.push(t.clone());
         }
         context.reverse();
+        // Full-window context: the trailing CONTEXT_WINDOW tokens regardless
+        // of sentence breaks. Indexed alongside the sentence-local key so a
+        // prompt that spans a sentence boundary can still use the preceding
+        // sentence to disambiguate. Identical to `context` when the window
+        // does not cross a break, so no duplicate node is created then.
+        let mut legacy: Vec<String> = prior_context
+            .iter()
+            .rev()
+            .take(CONTEXT_WINDOW)
+            .rev()
+            .cloned()
+            .collect();
         let tail = lookahead.len().min(COOCCURRENCE_WINDOW - 1);
         let lookahead = &lookahead[..tail];
         for (i, token) in tokens.iter().enumerate() {
             let tok_node = self.token_node(token);
+            let mut ctx_node = None;
             if !context.is_empty() {
                 let ctx_vec = self.context_vector(&context);
-                let ctx_node = self.find_or_create_context(&ctx_vec);
-                self.add_edge(ctx_node, tok_node, EdgeType::Observed, Horizon::Immediate);
-                self.touch(ctx_node);
+                let node = self.find_or_create_context(&ctx_vec);
+                self.add_edge(node, tok_node, EdgeType::Observed, Horizon::Immediate);
+                self.touch(node);
+                ctx_node = Some(node);
+            }
+            if legacy.len() > context.len() {
+                let legacy_vec = self.context_vector(&legacy);
+                let legacy_node = self.find_or_create_context(&legacy_vec);
+                if Some(legacy_node) != ctx_node {
+                    self.add_edge(legacy_node, tok_node, EdgeType::Observed, Horizon::Immediate);
+                    self.touch(legacy_node);
+                }
             }
             // Forward co-occurrence edges within the sentence window, weighted
             // by token distance (adjacent pairs bind strongest). The window
             // reads through the chunk boundary into `lookahead`.
             let combined_len = tokens.len() + lookahead.len();
             let end = (i + COOCCURRENCE_WINDOW).min(combined_len);
-            for idx in (i + 1)..end {
-                let next = if idx < tokens.len() {
-                    &tokens[idx]
-                } else {
-                    &lookahead[idx - tokens.len()]
-                };
-                if is_sentence_break(next) {
-                    break;
+            // A number token that absorbed its period ("8080.") is a content
+            // token (it still receives the edge from its predecessors above),
+            // but the sentence ends there: it must not co-occur with the next
+            // sentence's tokens. Standalone punctuation keeps its previous
+            // behaviour.
+            let absorbed_period = ends_sentence(token) && !is_sentence_break(token);
+            if !absorbed_period {
+                for idx in (i + 1)..end {
+                    let next = if idx < tokens.len() {
+                        &tokens[idx]
+                    } else {
+                        &lookahead[idx - tokens.len()]
+                    };
+                    if is_sentence_break(next) {
+                        break;
+                    }
+                    let to = self.token_node(next);
+                    let dist = idx - i;
+                    let delta = (COOCCURRENCE_WINDOW + 1 - dist) as u32;
+                    self.add_edge_delta(tok_node, to, EdgeType::Observed, Horizon::ShortRange, delta);
+                    if ends_sentence(next) {
+                        break;
+                    }
                 }
-                let to = self.token_node(next);
-                let dist = idx - i;
-                let delta = (COOCCURRENCE_WINDOW + 1 - dist) as u32;
-                self.add_edge_delta(tok_node, to, EdgeType::Observed, Horizon::ShortRange, delta);
             }
             self.touch(tok_node);
             if ends_sentence(token) {
@@ -549,6 +582,10 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
             }
             if context.len() > CONTEXT_WINDOW {
                 context.remove(0);
+            }
+            legacy.push(token.clone());
+            if legacy.len() > CONTEXT_WINDOW {
+                legacy.remove(0);
             }
         }
     }
