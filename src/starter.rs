@@ -5,10 +5,9 @@
 //! `POST /api/train/start` with an empty body produces a model that can
 //! already answer questions. Anything pasted or crawled later is additive.
 //!
-//! Kept deliberately short. The engine recalls a continuation from an
-//! 8-token rolling context window at 2048 bits, so context vectors from a
-//! large corpus collide and recall degrades; measured exact-prefix recall
-//! after consolidate + dream is ~60% at 21 sentences versus ~30% at 45.
+//! Kept short so the one-click path is fast. Context keys are sentence-local
+//! (the window resets at sentence breaks), so a prompt shorter than the
+//! 8-token window still matches the node built from its own sentence.
 
 /// One-line facts: each sentence is standalone so its trailing context window
 /// is unique and its continuation is recallable.

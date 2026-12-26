@@ -7,8 +7,9 @@
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use hsg_engine::ingest::{ingest_text, IngestConfig};
 use hsg_engine::server::{router, AppState};
-use hsg_engine::Engine;
+use hsg_engine::{Engine, ThinkConfig};
 use hsg_engine::starter::STARTER_CORPUS;
 use http_body_util::BodyExt;
 use std::sync::Arc;
@@ -216,4 +217,64 @@ fn m7_t6_starter_corpus_is_small_and_self_consistent() {
         assert!(seen.insert(*l), "duplicate starter line: {l}");
         assert!(l.ends_with('.'), "starter line should be a sentence: {l}");
     }
+}
+
+#[test]
+fn m7_t7_short_prompts_hit_their_sentence_context_node() {
+    // Context keys are sentence-local, so a prompt shorter than the 8-token
+    // window still matches the node built from that sentence (previously it
+    // missed and fell back to last-token chaining).
+    let engine = Engine::<32>::new(0x4853_472D_454E_4749);
+    let cfg = IngestConfig { threads: 0, chunk_tokens: 2048 };
+    ingest_text(&engine.graph, STARTER_CORPUS, &cfg);
+    let think = ThinkConfig {
+        thinking_steps: 0,
+        creativity_permille: 0,
+        max_tokens: 8,
+        ..Default::default()
+    };
+    for (prompt, expected) in [
+        ("Alice owns a", "red"),
+        ("Alice owns a red", "car"),
+        ("Bob owns a blue", "bike"),
+        ("Paris is a city in", "France"),
+        ("A triangle has exactly", "three"),
+        ("Seven is a prime", "number"),
+    ] {
+        let (answer, trace) = engine.think(prompt, &think);
+        assert!(
+            answer.starts_with(expected),
+            "{prompt:?} -> expected {expected:?}, got {answer:?}"
+        );
+        let hit_ctx = trace.hops.first().map(|h| {
+            h.activated
+                .iter()
+                .any(|(_, label, _)| label.starts_with("ctx#"))
+        });
+        assert_eq!(hit_ctx, Some(true), "{prompt:?} should match a context node");
+    }
+}
+
+#[test]
+fn m7_t8_context_resets_at_sentence_breaks() {
+    // A context node is keyed on the current sentence only: the same prompt
+    // must resolve to the same node regardless of what sentence preceded it,
+    // and a number token that absorbed its period ("8080.") ends the sentence.
+    let engine = Engine::<32>::new(7);
+    engine.train_text(
+        "The dashboard listens on port 8080. Alice owns a red car. Bob owns a blue bike.",
+    );
+    let think = ThinkConfig {
+        thinking_steps: 0,
+        creativity_permille: 0,
+        max_tokens: 6,
+        ..Default::default()
+    };
+    assert!(engine.think("Alice owns a red", &think).0.starts_with("car"));
+    assert!(engine.think("Bob owns a blue", &think).0.starts_with("bike"));
+    // The absorbed-period token still ends the sentence, so "Alice" starts a
+    // fresh context rather than inheriting "port 8080.".
+    assert!(hsg_engine::graph::ends_sentence("8080."));
+    assert!(hsg_engine::graph::ends_sentence("."));
+    assert!(!hsg_engine::graph::ends_sentence("car"));
 }

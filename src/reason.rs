@@ -114,6 +114,21 @@ impl<const WORDS: usize> Engine<WORDS> {
         HyperVector::bundle(&parts)
     }
 
+    /// Fingerprint of the current sentence only: the trailing tokens after
+    /// the last sentence break. Training keys context nodes on this, so a
+    /// short prompt like "Alice owns a red" hits its own node without having
+    /// to reproduce the previous sentence's tail.
+    fn sentence_context_vector(&self, tokens: &[String]) -> HyperVector<WORDS> {
+        let start = tokens
+            .iter()
+            .rposition(|t| crate::graph::ends_sentence(t))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let tail = &tokens[start..];
+        let from = tail.len().saturating_sub(crate::graph::CONTEXT_WINDOW);
+        self.context_vector(&tail[from..])
+    }
+
     /// Find the depth-1 context node whose vector best matches `q` within the
     /// context match radius.
     fn best_context_node(&self, q: &HyperVector<WORDS>) -> Option<(NodeId, u32)> {
@@ -186,8 +201,16 @@ impl<const WORDS: usize> Engine<WORDS> {
         trace: Option<&mut ThoughtTrace>,
     ) -> Vec<(NodeId, u64)> {
         let mut trace = trace;
-        let q = self.context_vector(tokens);
-        if let Some((ctx_node, _)) = self.best_context_node(&q) {
+        // Sentence-local fingerprint first (matches training keys), then the
+        // legacy full-window fingerprint for models trained before the reset.
+        let q_sentence = self.sentence_context_vector(tokens);
+        let q_legacy = self.context_vector(tokens);
+        let found = match self.best_context_node(&q_sentence) {
+            Some(hit) => Some(hit),
+            None if q_legacy != q_sentence => self.best_context_node(&q_legacy),
+            None => None,
+        };
+        if let Some((ctx_node, _)) = found {
             self.graph.touch(ctx_node);
             if let Some(tr) = trace.as_deref_mut() {
                 tr.hops.push(HopTrace {
@@ -269,6 +292,9 @@ impl<const WORDS: usize> Engine<WORDS> {
 
         // --- Spreading activation: accumulate token evidence over N hops ---
         let mut token_evidence: HashMap<NodeId, u64> = HashMap::new();
+        // Legacy full-window fingerprint: System-2's working memory is a
+        // spreading-activation register, not a context-node key, so it keeps
+        // the shape the t2 multi-hop tests were tuned against.
         let mut working_memory = self.context_vector(tokens);
         let mut layer = activation.clone();
 
@@ -526,7 +552,7 @@ impl<const WORDS: usize> Engine<WORDS> {
             }
             if emitted
                 .last()
-                .map(|t| crate::graph::is_sentence_break(t))
+                .map(|t| crate::graph::ends_sentence(t))
                 .unwrap_or(false)
             {
                 break;

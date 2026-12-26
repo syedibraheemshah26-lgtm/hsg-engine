@@ -501,13 +501,17 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
     /// `COOCCURRENCE_WINDOW - 1` tokens so cross-chunk co-occurrence edges are
     /// still produced. Both may be empty for whole-stream training.
     pub fn train_chunk(&self, tokens: &[String], prior_context: &[String], lookahead: &[String]) {
-        let mut context: Vec<String> = prior_context
-            .iter()
-            .rev()
-            .take(CONTEXT_WINDOW)
-            .rev()
-            .cloned()
-            .collect();
+        // Context is sentence-local: carry only the tokens after the last
+        // sentence break from the previous chunk, never the prior sentence's
+        // tail. Matches the reset inside the loop below.
+        let mut context: Vec<String> = Vec::new();
+        for t in prior_context.iter().rev() {
+            if context.len() == CONTEXT_WINDOW || ends_sentence(t.as_str()) {
+                break;
+            }
+            context.push(t.clone());
+        }
+        context.reverse();
         let tail = lookahead.len().min(COOCCURRENCE_WINDOW - 1);
         let lookahead = &lookahead[..tail];
         for (i, token) in tokens.iter().enumerate() {
@@ -538,7 +542,11 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
                 self.add_edge_delta(tok_node, to, EdgeType::Observed, Horizon::ShortRange, delta);
             }
             self.touch(tok_node);
-            context.push(token.clone());
+            if ends_sentence(token) {
+                context.clear();
+            } else {
+                context.push(token.clone());
+            }
             if context.len() > CONTEXT_WINDOW {
                 context.remove(0);
             }
@@ -661,6 +669,19 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
 /// Tokens that terminate a sentence (co-occurrence does not cross these).
 pub fn is_sentence_break(token: &str) -> bool {
     matches!(token, "." | "!" | "?" | ";" | "\n")
+}
+
+/// Sentence terminator, including number tokens that absorb their trailing
+/// period (e.g. "8080."). Context resets and generation stop use this;
+/// co-occurrence keeps using `is_sentence_break` so an edge into "8080."
+/// is still produced.
+pub fn ends_sentence(token: &str) -> bool {
+    is_sentence_break(token)
+        || token
+            .chars()
+            .last()
+            .map(|c| matches!(c, '.' | '!' | '?' | ';'))
+            .unwrap_or(false)
 }
 
 /// Persisted node record.
