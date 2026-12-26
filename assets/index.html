@@ -144,6 +144,7 @@
     <span class="title" id="modelTitle">default</span>
     <button class="ghost" id="btnRename" title="Rename this model">rename</button>
     <span class="sub" id="headerSub"></span>
+    <button class="primary" id="btnTrainNow" title="Train on the built-in starter corpus with the recommended settings">Train now</button>
     <button id="btnLibrary">Train / Crawl</button>
   </header>
 
@@ -171,7 +172,7 @@
 
   <div class="composer">
     <div class="opts">
-      <label>think <input id="optSteps" type="number" min="0" max="5" value="1" title="Reasoning steps" /></label>
+      <label>think <input id="optSteps" type="number" min="0" max="5" value="0" title="Reasoning steps (0 = direct recall)" /></label>
       <label>creativity <input id="optCreativity" type="number" min="0" max="1000" value="0" title="0 = strict, 1000 = dreamy" /></label>
     </div>
     <textarea id="prompt" rows="1" placeholder="Ask your model something…  (Enter to send, Shift+Enter for a new line)"></textarea>
@@ -186,38 +187,42 @@
   </div>
   <div class="drawer-body">
     <div class="card">
-      <h3>Train on text</h3>
-      <p>Paste text or point at a file. Training runs in the background — you can pause, resume or stop it, and the model is saved when it finishes.</p>
-      <div class="row" style="margin-bottom:8px">
-        <div class="field" style="flex:2"><label>File path (optional)</label><input id="trainFile" placeholder="C:\path\to\corpus.txt" /></div>
-      </div>
-      <textarea id="trainText" placeholder="Paste text here…"></textarea>
+      <h3>Train</h3>
+      <p>One click is enough: it trains on the built-in starter corpus, then consolidates and dreams with the recommended settings. Paste text or give a file to train on your own data instead. Runs in the background — pause, resume or stop it anytime, and the model is saved when it finishes.</p>
       <div class="row" style="margin-top:8px">
-        <label class="check"><input id="trainConsolidate" type="checkbox" /> consolidate</label>
-        <label class="check"><input id="trainDream" type="checkbox" /> dream</label>
-        <button class="primary" id="btnTrain" style="margin-left:auto">Train</button>
+        <button class="primary" id="btnTrain" style="margin-left:auto">Train now</button>
       </div>
+      <details style="margin-top:10px">
+        <summary class="ghost" style="cursor:pointer">use my own text instead</summary>
+        <div class="row" style="margin-top:8px">
+          <div class="field" style="flex:2"><label>File path (optional)</label><input id="trainFile" placeholder="C:\path\to\corpus.txt" /></div>
+        </div>
+        <textarea id="trainText" placeholder="Paste text here…"></textarea>
+      </details>
       <div class="out" id="trainOut" style="margin-top:9px">ready</div>
     </div>
 
     <div class="card">
       <h3>Grow from the web</h3>
-      <p>Polite, allowlisted, robots.txt-respecting crawler. It fetches pages and trains the model as it goes. Pause/stop anytime; resume with the same frontier file.</p>
-      <div class="row" style="margin-bottom:7px">
-        <div class="field"><label>Max pages</label><input id="crawlPages" type="number" min="1" value="5" /></div>
-        <div class="field"><label>Max depth</label><input id="crawlDepth" type="number" min="0" max="4" value="1" /></div>
-        <div class="field"><label>Delay (ms)</label><input id="crawlDelay" type="number" min="250" value="1000" /></div>
-      </div>
-      <div class="row" style="margin-bottom:7px">
-        <div class="field"><label>Seed URLs (optional)</label><input id="crawlSeeds" placeholder="https://en.wikipedia.org/wiki/Wikipedia:Contents" /></div>
-      </div>
-      <div class="row">
-        <div class="field"><label>Frontier file (resume)</label><input id="crawlState" placeholder="frontier.json" /></div>
-        <div class="field"><label>Corpus dir</label><input id="crawlCorpus" placeholder="corpus/" /></div>
-      </div>
+      <p>Polite, allowlisted, robots.txt-respecting crawler. It fetches pages and trains the model as it goes. The defaults work as-is; open the options only if you want more pages or your own seeds. Pause/stop anytime; resume with the same frontier file.</p>
       <div class="row" style="margin-top:8px">
-        <button class="primary" id="btnCrawl" style="margin-left:auto">Crawl</button>
+        <button class="primary" id="btnCrawl" style="margin-left:auto">Crawl the web</button>
       </div>
+      <details style="margin-top:10px">
+        <summary class="ghost" style="cursor:pointer">options</summary>
+        <div class="row" style="margin-top:8px">
+          <div class="field"><label>Max pages</label><input id="crawlPages" type="number" min="1" value="25" /></div>
+          <div class="field"><label>Max depth</label><input id="crawlDepth" type="number" min="0" max="4" value="2" /></div>
+          <div class="field"><label>Delay (ms)</label><input id="crawlDelay" type="number" min="250" value="1000" /></div>
+        </div>
+        <div class="row" style="margin-top:7px">
+          <div class="field"><label>Seed URLs (optional)</label><input id="crawlSeeds" placeholder="https://en.wikipedia.org/wiki/Wikipedia:Contents" /></div>
+        </div>
+        <div class="row" style="margin-top:7px">
+          <div class="field"><label>Frontier file (resume)</label><input id="crawlState" placeholder="frontier.json" /></div>
+          <div class="field"><label>Corpus dir</label><input id="crawlCorpus" placeholder="corpus/" /></div>
+        </div>
+      </details>
       <div class="out" id="crawlOut" style="margin-top:9px">ready</div>
     </div>
 
@@ -302,7 +307,7 @@ $('btnNewModel').onclick = async () => {
   try {
     const d = await api.post('/api/models/new', { name });
     currentModel = d.model; clearChat();
-    sysMsg(`Created model "${d.model}" — start training it from Train / Crawl.`);
+    sysMsg(`Created model "${d.model}" — press Train now in the header to fill it with the starter corpus.`);
     await refreshModels(); refreshStatus();
   } catch (err) { toast(err.message, true); }
 };
@@ -358,7 +363,9 @@ function renderJob(j) {
     if (j.result && shownResultFor !== key) {
       shownResultFor = key;
       sysMsg((j.kind === 'train'
-        ? `Training finished — ${fmtNum(j.result.tokens)} tokens, ${fmtNum(j.result.nodes)} nodes, ${fmtNum(j.result.edges)} edges.`
+        ? `Training finished — ${fmtNum(j.result.tokens)} tokens, ${fmtNum(j.result.nodes)} nodes, ${fmtNum(j.result.edges)} edges`
+          + (j.result.consolidated ? `, +${fmtNum(j.result.consolidated)} concepts` : '')
+          + (j.result.dream_bridges ? `, ${fmtNum(j.result.dream_bridges)} dreamt bridges` : '') + '.'
         : `Crawl finished — ${j.result.pages_fetched} pages, ${fmtNum(j.result.tokens_ingested)} tokens, ${fmtNum(j.result.nodes)} nodes (${j.result.stopped_reason}).`)
         + (j.message ? ' ' + j.message : ''));
       refreshStatus();
@@ -366,8 +373,8 @@ function renderJob(j) {
     return;
   }
   bar.classList.add('on');
-  $('jobWhat').textContent = j.phase === 'paused' ? 'paused — ' + j.kind
-    : (j.phase === 'stopping' ? 'stopping…' : (j.kind === 'train' ? 'training…' : 'crawling…'));
+  $('jobWhat').textContent = j.phase === 'paused' ? 'paused — ' + (j.label || j.kind)
+    : (j.phase === 'stopping' ? 'stopping…' : (j.label || (j.kind === 'train' ? 'training…' : 'crawling…')));
   const p = j.progress || {};
   const pct = p.total > 0 ? Math.min(100, Math.round(p.done / p.total * 100)) : 0;
   $('jobFill').style.width = pct + '%';
@@ -414,7 +421,7 @@ function botMsg(answer, trace) {
 }
 function clearChat() {
   chatEl.innerHTML = `<div class="hint">Type a prompt and press <b>Enter</b>.<br>
-    Train first from <b>Train / Crawl</b>, or make a new model in the sidebar.<br>
+    Press <b>Train now</b> in the header to fill it with the starter corpus, or make a new model in the sidebar.<br>
     <code>think</code> = reasoning steps (0–5) · <code>creativity</code> = 0 strict … 1000 dreamy</div>`;
 }
 
@@ -447,28 +454,32 @@ $('btnLibrary').onclick = () => $('drawer').classList.add('open');
 $('btnCloseDrawer').onclick = () => $('drawer').classList.remove('open');
 
 /* ---------------- train ---------------- */
-$('btnTrain').onclick = async () => {
-  const body = {
-    text: $('trainText').value,
-    file: $('trainFile').value.trim() || undefined,
-    consolidate: $('trainConsolidate').checked,
-    dream: $('trainDream').checked,
-  };
+async function startTrain() {
+  // Empty body = train on the built-in starter corpus with the recommended
+  // settings (consolidate + dream on). Own text is opt-in via the details box.
+  const text = $('trainText').value;
+  const file = $('trainFile').value.trim();
+  const body = (text.trim() || file) ? { text, file: file || undefined } : {};
   $('trainOut').textContent = 'starting…';
   try {
     const r = await api.post('/api/train/start', body);
     $('trainOut').textContent = 'running in background — watch the bar at the top.';
     renderJob(r);
   } catch (err) { $('trainOut').textContent = '⚠ ' + err.message; }
-};
+}
+$('btnTrain').onclick = startTrain;
+$('btnTrainNow').onclick = startTrain;
 
 /* ---------------- crawl ---------------- */
 $('btnCrawl').onclick = async () => {
-  const body = {
-    max_pages: Number($('crawlPages').value) || 5,
-    max_depth: Number($('crawlDepth').value) || 1,
-    delay_ms: Number($('crawlDelay').value) || 1000,
-  };
+  // Empty body = the server's recommended crawl defaults.
+  const maxPages = $('crawlPages').value.trim();
+  const maxDepth = $('crawlDepth').value.trim();
+  const delay = $('crawlDelay').value.trim();
+  const body = {};
+  if (maxPages) body.max_pages = Number(maxPages);
+  if (maxDepth) body.max_depth = Number(maxDepth);
+  if (delay) body.delay_ms = Number(delay);
   const seeds = $('crawlSeeds').value.trim();
   if (seeds) body.seeds = seeds.split(',').map(s => s.trim()).filter(Boolean);
   const fs = $('crawlState').value.trim(); if (fs) body.frontier_path = fs;

@@ -37,7 +37,7 @@ struct Assets;
 pub struct Job {
     pub id: u64,
     pub kind: &'static str,
-    pub label: String,
+    pub label: parking_lot::Mutex<String>,
     pub ctl: Arc<crate::job::Control>,
     pub started: std::time::Instant,
     /// "running" | "paused" | "stopping" | "done" | "error"
@@ -52,7 +52,7 @@ impl Job {
         Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             kind,
-            label: label.into(),
+            label: parking_lot::Mutex::new(label.into()),
             ctl: Arc::new(crate::job::Control::new(0)),
             started: std::time::Instant::now(),
             phase: parking_lot::Mutex::new("running".into()),
@@ -67,7 +67,7 @@ impl Job {
         serde_json::json!({
             "id": self.id,
             "kind": self.kind,
-            "label": self.label,
+            "label": self.label.lock().clone(),
             "phase": phase,
             "progress": { "done": done, "total": total },
             "elapsed_ms": self.started.elapsed().as_millis(),
@@ -196,10 +196,11 @@ struct TrainRequest {
     threads: usize,
     #[serde(default)]
     chunk: usize,
+    /// Unset = endpoint default (off for `/api/train`, on for `/api/train/start`).
     #[serde(default)]
-    consolidate: bool,
+    consolidate: Option<bool>,
     #[serde(default)]
-    dream: bool,
+    dream: Option<bool>,
     #[serde(default = "default_max_bridges")]
     dream_bridges: usize,
 }
@@ -435,11 +436,11 @@ async fn train<const WORDS: usize>(
     let report = ingest_text(&state.engine().graph, &text, &cfg);
 
     let mut consolidated = 0;
-    if req.consolidate {
+    if req.consolidate.unwrap_or(false) {
         consolidated = state.engine().graph.consolidate_concepts(4).total_created;
     }
     let mut dream_bridges = 0;
-    if req.dream {
+    if req.dream.unwrap_or(false) {
         dream_bridges = state
             .engine()
             .dream(&DreamConfig {
@@ -866,21 +867,29 @@ async fn job_stop<const WORDS: usize>(
     Json(serde_json::json!({ "phase": "idle" }))
 }
 
+/// Background training. With no `text` / `file` it trains on the built-in
+/// starter corpus, so one click on an empty model does something useful.
+/// Consolidate and dream both default to on here: they are the recommended
+/// defaults and the drawer no longer asks the user to opt in.
 async fn train_start<const WORDS: usize>(
     State(state): State<Arc<AppState<WORDS>>>,
     Json(req): Json<TrainRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     bump(&state);
     job_guard(&state)?;
-    let text = match &req.file {
-        Some(path) => std::fs::read_to_string(path)
-            .map_err(|e| (StatusCode::BAD_REQUEST, format!("cannot read {path}: {e}")))?,
-        None => req.text.clone(),
+    let (text, source) = match &req.file {
+        Some(path) if !path.trim().is_empty() => (
+            std::fs::read_to_string(path)
+                .map_err(|e| (StatusCode::BAD_REQUEST, format!("cannot read {path}: {e}")))?,
+            path.clone(),
+        ),
+        _ if !req.text.trim().is_empty() => (req.text.clone(), "pasted text".to_string()),
+        _ => (
+            crate::starter::STARTER_CORPUS.to_string(),
+            "the built-in starter corpus".to_string(),
+        ),
     };
-    if text.trim().is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "empty training text".into()));
-    }
-    let job = Arc::new(Job::new("train", format!("training on {} chars", text.len())));
+    let job = Arc::new(Job::new("train", format!("training on {source}")));
     *state.job.lock() = Some(job.clone());
     let engine = state.engine();
     let st = state.clone();
@@ -889,9 +898,29 @@ async fn train_start<const WORDS: usize>(
         threads: req.threads,
         chunk_tokens: req.chunk.max(256),
     };
+    let consolidate = req.consolidate.unwrap_or(true);
+    let dream = req.dream.unwrap_or(true);
+    let dream_bridges = req.dream_bridges;
     tokio::task::spawn_blocking(move || {
         let (report, stopped) =
             crate::ingest::ingest_text_controlled(&engine.graph, &text, &cfg, &job2.ctl);
+        let mut consolidated = 0;
+        let mut bridges = 0;
+        if !stopped {
+            if consolidate {
+                *job2.label.lock() = "consolidating concepts".into();
+                consolidated = engine.graph.consolidate_concepts(4).total_created;
+            }
+            if dream {
+                *job2.label.lock() = "dreaming".into();
+                bridges = engine
+                    .dream(&DreamConfig {
+                        max_bridges: dream_bridges,
+                        ..Default::default()
+                    })
+                    .bridges_created;
+            }
+        }
         if stopped {
             *job2.message.lock() = "stopped early (partial progress kept)".into();
         }
@@ -900,6 +929,8 @@ async fn train_start<const WORDS: usize>(
             "chunks": report.chunks,
             "nodes": engine.graph.node_count(),
             "edges": engine.graph.edge_count(),
+            "consolidated": consolidated,
+            "dream_bridges": bridges,
             "elapsed_ms": report.elapsed_ms,
         }));
         st.autosave_current();

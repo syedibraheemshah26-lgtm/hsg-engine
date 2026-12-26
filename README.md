@@ -19,7 +19,7 @@ matrix multiplication and backpropagation with:
 - **Embedded dashboard + REST/WS server** (axum): dark-mode UI compiled into
   the binary, live graph stats over WebSocket, REST API for every engine op.
 ## Status
-**Milestones 1-5 complete.**
+**Milestones 1-7 complete.**
 - Milestone 1: core engine, LSH graph, System-2 reasoning, symbolic triggers,
   acceptance tests.
 - Milestone 2: rayon multi-threaded ingestion (deterministic, chunk-boundary
@@ -35,9 +35,14 @@ matrix multiplication and backpropagation with:
   training corpus — allowlisted hosts only, robots.txt-compliant (Disallow /
   Allow / Crawl-delay), per-hop validated redirects, SSRF guard, circuit
   breaker, resumable frontier file, and on-disk corpus + `index.tsv`.
+- Milestone 6: chat dashboard with a model library (new / open / rename /
+  delete) and background train/crawl jobs with pause, resume and stop.
+- Milestone 7: one-button training. **Train now** with no input trains on the
+  built-in starter corpus (`src/starter.rs`) and runs consolidate + dream with
+  the recommended defaults; advanced options are collapsed behind a toggle.
 ## Usage
 ```bash
-cargo test                         # 93 tests (53 unit + 5 m1 + 8 m2 + 8 m3 + 7 m4 + 6 m5 + 6 m6)
+cargo test                         # 99 tests (53 unit + 5 m1 + 8 m2 + 8 m3 + 7 m4 + 6 m5 + 6 m6 + 6 m7)
 cargo run --release -- --serve --port 8080
 ```
 One-shot CLI demos:
@@ -87,7 +92,7 @@ cargo run --release -- --train corpus.txt --serve --port 8080
 | `/api/models/open` | POST | `{name}` -> load a model and swap the live graph |
 | `/api/models/rename` | POST | `{name, new_name}` -> rename the model file |
 | `/api/models/delete` | POST | `{name}` -> delete a model file (not `default`) |
-| `/api/train/start` | POST | `{text|file, threads, chunk, consolidate, dream}` -> start a background training job |
+| `/api/train/start` | POST | `{text|file, threads, chunk, consolidate, dream}` -> start a background training job. An empty body trains on the built-in starter corpus with `consolidate` + `dream` on |
 | `/api/crawl/start` | POST | same body as `/api/crawl` -> start a background crawl job |
 | `/api/job` | GET | active/last job: `{id, kind, phase, progress:{done,total}, message, result}` |
 | `/api/job/pause` | POST | pause the running job (it blocks between chunks/pages) |
@@ -170,7 +175,10 @@ cargo run --release -- --serve --port 8080 --models-dir models --model default
   `creativity` (0-1000) are small inputs beside it; no tabs to hunt through.
 - **Live stats bar** — nodes, edges, words, observed/dreamt edges, model size
   and RAM, refreshed from `/api/status` and the `/ws` stream.
-- **One-click training** — the *Train / Crawl* drawer starts background jobs;
+- **One-click training** — press **Train now** in the header (or the drawer
+  button). With no input it trains on the built-in starter corpus and runs
+  consolidate + dream; paste text or give a file only if you want your own
+  data. The *Train / Crawl* drawer starts background jobs;
   a progress bar at the top has **Pause / Resume / Stop**. Partial progress is
   kept and the model autosaves when a job ends.
 - **Model library (sidebar)** — `+ New model` creates a fresh `.hsg`; click a
@@ -195,9 +203,11 @@ cargo run --release -- --serve --port 8080 --models-dir models --model default
 | `src/dream.rs` | Gated dream cycle: synthetic bridges between structural twins |
 | `src/server.rs` | axum router: REST `/api/*`, WebSocket `/ws`, embedded assets, model library, job control |
 | `src/job.rs` | shared pause/resume/stop + progress primitives for background jobs |
+| `src/starter.rs` | built-in starter corpus used when training with no input |
 | `src/web.rs` | safe polite crawler: robots.txt, allowlist, SSRF guard, HTML extraction, frontier |
 | `tests/milestone5.rs` | M5 acceptance tests (safety defaults, robots, extraction, links, resume) |
 | `tests/milestone6.rs` | M6 acceptance tests (model library, background jobs, pause/stop) |
+| `tests/milestone7.rs` | M7 acceptance tests (one-click training on the starter corpus, default consolidate/dream) |
 | `assets/index.html` | dark-mode dashboard (embedded via rust-embed) |
 | `scripts/hsg.ps1` | `hsg` launcher: pull, build, serve |
 | `scripts/install-hsg.ps1` | one-time installer that puts `hsg` on PATH |
