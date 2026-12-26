@@ -16,6 +16,7 @@ pub mod reason;
 pub mod server;
 pub mod symbolic;
 pub mod tokenizer;
+pub mod web;
 
 pub use graph::{EdgeType, Horizon, NodeId, SparseGraph};
 pub use hypervector::{BitWidth, HyperVector};

@@ -59,6 +59,30 @@ struct Args {
     /// Prune the graph to this percentage of the RAM ceiling (0 = no prune).
     #[arg(long, default_value_t = 0)]
     prune_percent: u64,
+    /// Crawl the web (allowlisted hosts, robots.txt-respecting) to grow the corpus.
+    #[arg(long, default_value_t = false)]
+    crawl: bool,
+    /// Comma-separated seed URLs for --crawl (defaults to Wikipedia contents pages).
+    #[arg(long)]
+    crawl_seeds: Option<String>,
+    /// Comma-separated allowlisted hosts for --crawl (default en.wikipedia.org).
+    #[arg(long)]
+    crawl_hosts: Option<String>,
+    /// Max pages fetched per --crawl run.
+    #[arg(long, default_value_t = 25)]
+    crawl_pages: usize,
+    /// Max link depth from seeds for --crawl.
+    #[arg(long, default_value_t = 2)]
+    crawl_depth: u32,
+    /// Politeness delay between requests in ms (>= robots Crawl-delay).
+    #[arg(long, default_value_t = 1000)]
+    crawl_delay_ms: u64,
+    /// Persistent frontier file for --crawl (resume across runs).
+    #[arg(long)]
+    crawl_state: Option<PathBuf>,
+    /// Directory to save fetched page text + index.tsv for a growing dataset.
+    #[arg(long)]
+    corpus_dir: Option<PathBuf>,
 }
 fn main() {
     let args = Args::parse();
@@ -114,6 +138,42 @@ fn run<const WORDS: usize>(args: &Args, cfg: &ThinkConfig) {
             engine.graph.edge_count()
         );
     }
+    if args.crawl {
+        use hsg_engine::web::{crawl, CrawlConfig, DEFAULT_HOSTS, DEFAULT_SEEDS};
+        let cfg = CrawlConfig {
+            seeds: args
+                .crawl_seeds
+                .as_ref()
+                .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+                .unwrap_or_else(|| DEFAULT_SEEDS.iter().map(|s| s.to_string()).collect()),
+            allowed_hosts: args
+                .crawl_hosts
+                .as_ref()
+                .map(|s| s.split(',').map(|x| x.trim().to_ascii_lowercase()).filter(|x| !x.is_empty()).collect())
+                .unwrap_or_else(|| DEFAULT_HOSTS.iter().map(|s| s.to_string()).collect()),
+            max_pages: args.crawl_pages,
+            max_depth: args.crawl_depth,
+            delay_ms: args.crawl_delay_ms,
+            frontier_path: args.crawl_state.clone(),
+            corpus_dir: args.corpus_dir.clone(),
+            ..Default::default()
+        };
+        let report = crawl(&engine.graph, &cfg);
+        eprintln!(
+            "crawl: {} pages fetched, {} skipped, {} failed, {} robots-blocked; {} links queued; {} bytes; {} tokens ingested; frontier {} visited / {} remaining; stopped: {} ({} ms)",
+            report.pages_fetched,
+            report.pages_skipped,
+            report.pages_failed,
+            report.robots_blocked,
+            report.links_queued,
+            report.bytes_downloaded,
+            report.tokens_ingested,
+            report.visited_total,
+            report.frontier_remaining,
+            report.stopped_reason,
+            report.elapsed_ms
+        );
+    }
     if args.consolidate {
         let report = engine.graph.consolidate_concepts(4);
         eprintln!(
@@ -163,7 +223,7 @@ fn run<const WORDS: usize>(args: &Args, cfg: &ThinkConfig) {
             let r = engine.analogy(parts[0], parts[1], parts[2]);
             match &r.answer {
                 Some(ans) => eprintln!(
-                    "analogy {}:{} :: {}:{} (distance {}, confidence {}ΓÇ░)",
+                    "analogy {}:{} :: {}:{} (distance {}, confidence {}‰)",
                     parts[0], parts[1], parts[2], ans, r.distance, r.confidence_permille
                 ),
                 None => eprintln!("analogy: no vocabulary candidate"),

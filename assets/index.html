@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>HSG-Engine ΓÇö Holographic Sparse Graph Engine</title>
+<title>HSG-Engine — Holographic Sparse Graph Engine</title>
 <style>
   :root {
     --bg: #0b0f17; --panel: #121826; --panel-2: #0f1420; --border: #1f2a3d;
@@ -58,7 +58,7 @@
 <header>
   <span class="dot"></span>
   <h1>HSG-Engine</h1>
-  <span class="badge ok" id="connBadge">connectingΓÇª</span>
+  <span class="badge ok" id="connBadge">connecting…</span>
   <span class="sub" id="headerSub">Holographic Sparse Graph Engine</span>
 </header>
 <main>
@@ -66,14 +66,14 @@
     <div class="panel">
       <h2>Graph status</h2>
       <div class="stats">
-        <div class="stat"><div class="v" id="sNodes">ΓÇô</div><div class="k">Nodes</div></div>
-        <div class="stat"><div class="v" id="sEdges">ΓÇô</div><div class="k">Edges</div></div>
-        <div class="stat"><div class="v" id="sTokens">ΓÇô</div><div class="k">Vocabulary</div></div>
-        <div class="stat"><div class="v" id="sBits">ΓÇô</div><div class="k">Bit width</div></div>
-        <div class="stat"><div class="v" id="sObs">ΓÇô</div><div class="k">Observed</div></div>
-        <div class="stat"><div class="v" id="sSyn">ΓÇô</div><div class="k">Synthetic</div></div>
-        <div class="stat"><div class="v" id="sBytes">ΓÇô</div><div class="k">Graph bytes</div></div>
-        <div class="stat"><div class="v" id="sRss">ΓÇô</div><div class="k">Process RSS</div></div>
+        <div class="stat"><div class="v" id="sNodes">–</div><div class="k">Nodes</div></div>
+        <div class="stat"><div class="v" id="sEdges">–</div><div class="k">Edges</div></div>
+        <div class="stat"><div class="v" id="sTokens">–</div><div class="k">Vocabulary</div></div>
+        <div class="stat"><div class="v" id="sBits">–</div><div class="k">Bit width</div></div>
+        <div class="stat"><div class="v" id="sObs">–</div><div class="k">Observed</div></div>
+        <div class="stat"><div class="v" id="sSyn">–</div><div class="k">Synthetic</div></div>
+        <div class="stat"><div class="v" id="sBytes">–</div><div class="k">Graph bytes</div></div>
+        <div class="stat"><div class="v" id="sRss">–</div><div class="k">Process RSS</div></div>
       </div>
       <div class="legend">
         <span><i style="background:#38d39f"></i>tokens (depth 0)</span>
@@ -94,27 +94,28 @@
       <button class="tab" data-tab="consolidate">Consolidate</button>
       <button class="tab" data-tab="dream">Dream</button>
       <button class="tab" data-tab="analogy">Analogy</button>
-      <button class="tab" data-tab="ops">Prune / Save / Load</button>
+      <button class="tab" data-tab="crawl">Web Crawl</button>
+    <button class="tab" data-tab="ops">Prune / Save / Load</button>
     </div>
     <div class="panel tab-page" id="page-think">
       <h2>Reasoning</h2>
       <div class="row">
-        <div class="field" style="flex:2"><label>Prompt</label><input id="prompt" placeholder="Alice owns a redΓÇª" /></div>
+        <div class="field" style="flex:2"><label>Prompt</label><input id="prompt" placeholder="Alice owns a red…" /></div>
       </div>
       <div class="row">
-        <div class="field"><label>Thinking steps (0ΓÇô5)</label><input id="steps" type="number" min="0" max="5" value="0" /></div>
-        <div class="field"><label>Creativity (0ΓÇô1000)</label><input id="creativity" type="number" min="0" max="1000" value="0" /></div>
+        <div class="field"><label>Thinking steps (0–5)</label><input id="steps" type="number" min="0" max="5" value="0" /></div>
+        <div class="field"><label>Creativity (0–1000)</label><input id="creativity" type="number" min="0" max="1000" value="0" /></div>
         <div class="field"><label>Max tokens</label><input id="maxTokens" type="number" min="1" max="512" value="32" /></div>
       </div>
       <div class="row"><button class="primary" id="btnThink">Think</button></div>
-      <div class="out" id="thinkOut">ΓÇö</div>
+      <div class="out" id="thinkOut">—</div>
     </div>
     <div class="panel tab-page hidden" id="page-train">
       <h2>Train</h2>
       <div class="row">
         <div class="field"><label>File path (optional, overrides text)</label><input id="trainFile" placeholder="C:\path\to\corpus.txt" /></div>
       </div>
-      <textarea id="trainText" placeholder="Paste corpus text hereΓÇª"></textarea>
+      <textarea id="trainText" placeholder="Paste corpus text here…"></textarea>
       <div class="row">
         <div class="field"><label>Threads (0 = auto)</label><input id="threads" type="number" min="0" value="0" /></div>
         <div class="field"><label>Chunk tokens</label><input id="chunk" type="number" min="256" value="2048" /></div>
@@ -122,23 +123,42 @@
         <label class="field" style="flex-direction:row;align-items:center;gap:6px"><input id="trainDream" type="checkbox" /> dream</label>
       </div>
       <div class="row"><button class="primary" id="btnTrain">Train</button></div>
-      <div class="out" id="trainOut">ΓÇö</div>
+      <div class="out" id="trainOut">—</div>
+    </div>
+    <div class="panel tab-page hidden" id="page-crawl">
+      <h2>Web Crawl</h2>
+      <p style="color:var(--muted);font-size:12px">Polite, allowlisted, robots.txt-respecting crawler. Grows the training corpus page by page; resume with a frontier file so the dataset keeps growing.</p>
+      <div class="row">
+        <div class="field"><label>Seed URLs (comma-separated)</label><input id="crawlSeeds" placeholder="https://en.wikipedia.org/wiki/Wikipedia:Contents" /></div>
+        <div class="field"><label>Allowed hosts</label><input id="crawlHosts" placeholder="en.wikipedia.org" /></div>
+      </div>
+      <div class="row">
+        <div class="field"><label>Max pages</label><input id="crawlPages" type="number" min="1" value="5" /></div>
+        <div class="field"><label>Max depth</label><input id="crawlDepth" type="number" min="0" max="4" value="1" /></div>
+        <div class="field"><label>Delay (ms)</label><input id="crawlDelay" type="number" min="250" value="1000" /></div>
+      </div>
+      <div class="row">
+        <div class="field"><label>Frontier file (resume)</label><input id="crawlState" placeholder="frontier.json" /></div>
+        <div class="field"><label>Corpus dir</label><input id="crawlCorpus" placeholder="corpus/" /></div>
+      </div>
+      <div class="row"><button class="primary" id="btnCrawl">Crawl</button></div>
+      <div class="out" id="crawlOut">—</div>
     </div>
     <div class="panel tab-page hidden" id="page-consolidate">
       <h2>Consolidate concepts</h2>
-      <p style="color:var(--muted);font-size:12px">Recursive structural clustering: tokens ΓåÆ depth-2 categories ΓåÆ depth-3 themes ΓåÆ depth-4 archetypes.</p>
+      <p style="color:var(--muted);font-size:12px">Recursive structural clustering: tokens → depth-2 categories → depth-3 themes → depth-4 archetypes.</p>
       <div class="row"><button class="primary" id="btnConsolidate">Run consolidation</button></div>
-      <div class="out" id="consolidateOut">ΓÇö</div>
+      <div class="out" id="consolidateOut">—</div>
     </div>
     <div class="panel tab-page hidden" id="page-dream">
       <h2>Gated dream cycle</h2>
       <p style="color:var(--muted);font-size:12px">Synthesizes capped <code>Synthetic</code> bridges between structural twin tokens. Observed facts are never modified; strict reasoning ignores these edges.</p>
       <div class="row">
         <div class="field"><label>Max bridges</label><input id="dreamMax" type="number" min="0" value="64" /></div>
-        <div class="field"><label>Twin overlap (ΓÇ░)</label><input id="dreamOverlap" type="number" min="0" max="1000" value="600" /></div>
+        <div class="field"><label>Twin overlap (‰)</label><input id="dreamOverlap" type="number" min="0" max="1000" value="600" /></div>
       </div>
       <div class="row"><button class="primary" id="btnDream">Dream</button></div>
-      <div class="out" id="dreamOut">ΓÇö</div>
+      <div class="out" id="dreamOut">—</div>
     </div>
     <div class="panel tab-page hidden" id="page-analogy">
       <h2>Vector analogy <span style="color:var(--muted)">a : b :: c : ?</span></h2>
@@ -148,7 +168,7 @@
         <div class="field"><label>c</label><input id="anaC" placeholder="Bob" /></div>
       </div>
       <div class="row"><button class="primary" id="btnAnalogy">Solve</button></div>
-      <div class="out" id="analogyOut">ΓÇö</div>
+      <div class="out" id="analogyOut">—</div>
     </div>
     <div class="panel tab-page hidden" id="page-ops">
       <h2>Prune</h2>
@@ -156,7 +176,7 @@
         <div class="field"><label>Percent of RAM ceiling</label><input id="prunePct" type="number" min="1" max="100" value="50" /></div>
         <div style="align-self:flex-end"><button class="primary" id="btnPrune">Prune</button></div>
       </div>
-      <div class="out" id="pruneOut">ΓÇö</div>
+      <div class="out" id="pruneOut">—</div>
       <h2 style="margin-top:16px">Save</h2>
       <div class="row">
         <div class="field"><label>Path</label><input id="savePath" placeholder="model.hsg" /></div>
@@ -167,7 +187,7 @@
         <div class="field"><label>Path</label><input id="loadPath" placeholder="model.hsg" /></div>
         <div style="align-self:flex-end"><button id="btnLoad">Load .hsg</button></div>
       </div>
-      <div class="out" id="opsOut">ΓÇö</div>
+      <div class="out" id="opsOut">—</div>
     </div>
   </section>
 </main>
@@ -203,7 +223,7 @@ function applyStats(s) {
   if (s.rss_bytes != null) $('sRss').textContent = fmtBytes(s.rss_bytes);
   if (s.depth_counts) { lastDepth = s.depth_counts; drawBars(); }
   if (s.label || s.uptime_ms != null) {
-    $('headerSub').textContent = `label: ${s.label ?? 'default'} ┬╖ uptime ${Math.round((s.uptime_ms ?? 0)/1000)}s ┬╖ ${s.requests ?? 0} requests`;
+    $('headerSub').textContent = `label: ${s.label ?? 'default'} · uptime ${Math.round((s.uptime_ms ?? 0)/1000)}s · ${s.requests ?? 0} requests`;
   }
 }
 async function refreshStatus() {
@@ -213,7 +233,7 @@ let ws;
 function connectWS() {
   ws = new WebSocket(`ws://${location.host}/ws`);
   ws.onopen = () => { $('connBadge').textContent = 'live'; $('connBadge').className = 'badge ok'; };
-  ws.onclose = () => { $('connBadge').textContent = 'reconnectingΓÇª'; $('connBadge').className = 'badge warn'; setTimeout(connectWS, 1500); };
+  ws.onclose = () => { $('connBadge').textContent = 'reconnecting…'; $('connBadge').className = 'badge warn'; setTimeout(connectWS, 1500); };
   ws.onmessage = (ev) => {
     try {
       const m = JSON.parse(ev.data);
@@ -233,12 +253,12 @@ $('btnThink').onclick = async () => {
       max_tokens: +$('maxTokens').value,
     });
     $('thinkOut').innerHTML = `<span class="ans">${escapeHtml(d.answer || '(no answer)')}</span>\n` +
-      `<span style="color:var(--muted)">synthetic: ${d.trace?.used_synthetic ?? false} ┬╖ symbolic: ${d.trace?.symbolic?.kind ?? 'none'}</span>`;
+      `<span style="color:var(--muted)">synthetic: ${d.trace?.used_synthetic ?? false} · symbolic: ${d.trace?.symbolic?.kind ?? 'none'}</span>`;
     log(`think "${$('prompt').value}" -> ${d.answer}`);
   } catch (e) { $('thinkOut').textContent = 'error: ' + e.message; }
 };
 $('btnTrain').onclick = async () => {
-  $('trainOut').textContent = 'trainingΓÇª';
+  $('trainOut').textContent = 'training…';
   try {
     const d = await post('/api/train', {
       text: $('trainText').value,
@@ -252,6 +272,24 @@ $('btnTrain').onclick = async () => {
     log(`trained ${d.tokens} tokens -> ${d.nodes} nodes / ${d.edges} edges`);
     refreshStatus();
   } catch (e) { $('trainOut').textContent = 'error: ' + e.message; }
+};
+$('btnCrawl').onclick = async () => {
+  $('crawlOut').textContent = 'crawling… (polite: respects robots.txt + delay)';
+  try {
+    const split = (s) => s.split(',').map(x => x.trim()).filter(Boolean);
+    const d = await post('/api/crawl', {
+      seeds: split($('crawlSeeds').value),
+      allowed_hosts: split($('crawlHosts').value),
+      max_pages: +$('crawlPages').value,
+      max_depth: +$('crawlDepth').value,
+      delay_ms: +$('crawlDelay').value,
+      frontier_path: $('crawlState').value || null,
+      corpus_dir: $('crawlCorpus').value || null,
+    });
+    $('crawlOut').textContent = JSON.stringify(d, null, 2);
+    log(`crawled ${d.pages_fetched} pages -> ${d.tokens_ingested} tokens (${d.stopped_reason})`);
+    refreshStatus();
+  } catch (e) { $('crawlOut').textContent = 'error: ' + e.message; }
 };
 $('btnConsolidate').onclick = async () => {
   try {
@@ -273,7 +311,7 @@ $('btnAnalogy').onclick = async () => {
   try {
     const d = await post('/api/analogy', { a: $('anaA').value, b: $('anaB').value, c: $('anaC').value });
     $('analogyOut').innerHTML = `<span class="ans">${escapeHtml(d.answer ?? '(none)')}</span>\n` +
-      `<span style="color:var(--muted)">distance ${d.distance} ┬╖ confidence ${d.confidence_permille}ΓÇ░</span>`;
+      `<span style="color:var(--muted)">distance ${d.distance} · confidence ${d.confidence_permille}‰</span>`;
     log(`analogy -> ${d.answer}`);
   } catch (e) { $('analogyOut').textContent = 'error: ' + e.message; }
 };

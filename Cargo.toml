@@ -25,6 +25,8 @@ bincode = "1.3"
 rust-embed = "8"
 sysinfo = "0.31"
 clap = { version = "4", features = ["derive"] }
+ureq = { version = "2", features = ["tls", "gzip"] }
+url = "2"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

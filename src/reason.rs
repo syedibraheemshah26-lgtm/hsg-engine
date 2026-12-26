@@ -496,7 +496,22 @@ impl<const WORDS: usize> Engine<WORDS> {
                     .map(|(id, s)| (self.node_label(*id), *s as u32))
                     .collect();
             }
-            let Some(next_id) = self.pick_token(&ranked, cfg) else {
+            // Repetition guard: drop tokens already emitted; stop the sentence
+            // when the ranking offers nothing new (dense graphs otherwise loop).
+            let filtered: Vec<(NodeId, u64)> = if emitted.is_empty() {
+                ranked.clone()
+            } else {
+                let kept: Vec<(NodeId, u64)> = ranked
+                    .iter()
+                    .copied()
+                    .filter(|(id, _)| !emitted.contains(&self.node_label(*id)))
+                    .collect();
+                if kept.is_empty() {
+                    break;
+                }
+                kept
+            };
+            let Some(next_id) = self.pick_token(&filtered, cfg) else {
                 break;
             };
             self.graph.touch(next_id);

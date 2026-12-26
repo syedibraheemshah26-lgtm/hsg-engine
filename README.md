@@ -19,21 +19,25 @@ matrix multiplication and backpropagation with:
 - **Embedded dashboard + REST/WS server** (axum): dark-mode UI compiled into
   the binary, live graph stats over WebSocket, REST API for every engine op.
 ## Status
-**Milestones 1-4 complete.**
+**Milestones 1-5 complete.**
 - Milestone 1: core engine, LSH graph, System-2 reasoning, symbolic triggers,
   acceptance tests.
 - Milestone 2: rayon multi-threaded ingestion (deterministic, chunk-boundary
   context + lookahead carried), recursive concept consolidation
   (depth 2..=4 AbstractSuperNodes), memory-cap pruning + cold spill log,
   `.hsg` binary persistence.
-- Milestone 3: gated Holographic Analogy & Creative Abstraction Layer ΓÇö
+- Milestone 3: gated Holographic Analogy & Creative Abstraction Layer —
   role-filler bind/unbind, exact XOR vector analogies, relation transfer,
   and a gated dream cycle that synthesizes capped `Synthetic` bridges between
   structurally equivalent "twin" tokens (never touching observed facts).
 - Milestone 4: axum REST/WS server + embedded dark-mode dashboard on :8080.
+- Milestone 5: safe, polite, resumable web crawler (`--crawl`) that grows the
+  training corpus — allowlisted hosts only, robots.txt-compliant (Disallow /
+  Allow / Crawl-delay), per-hop validated redirects, SSRF guard, circuit
+  breaker, resumable frontier file, and on-disk corpus + `index.tsv`.
 ## Usage
 ```bash
-cargo test                         # 69 tests (41 unit + 5 m1 + 8 m2 + 8 m3 + 7 m4)
+cargo test                         # 91 tests (51 unit + 5 m1 + 8 m2 + 8 m3 + 7 m4 + 6 m5)
 cargo run --release -- --serve --port 8080
 ```
 One-shot CLI demos:
@@ -58,7 +62,7 @@ cargo run -- --train corpus.txt --analogy "Alice,Alice,Alice"
 cargo run -- --train corpus.txt --prompt "Alice owns a red" \
     --thinking-steps 3 --creativity 800
 ```
-Milestone 4 ΓÇö dashboard + API:
+Milestone 4 — dashboard + API:
 ```bash
 # start the server (dashboard at http://127.0.0.1:8080)
 cargo run --release -- --serve --port 8080
@@ -77,9 +81,47 @@ cargo run --release -- --train corpus.txt --serve --port 8080
 | `/api/prune` | POST | `{percent_of_ceiling | target_bytes}` |
 | `/api/save` | POST | `{path, label}` -> `.hsg` snapshot |
 | `/api/load` | POST | `{path}` -> swap in a loaded graph |
+| `/api/crawl` | POST | `{seeds, allowed_hosts, max_pages, max_depth, delay_ms, frontier_path, corpus_dir}` -> crawl + train |
 | `/api/graph` | GET | `?limit=&depth=&token=&allow_synthetic=` node/edge sample |
 | `/api/node` | GET | `?token=<node id>` node + incoming/outgoing edges |
 | `/ws` | WS | streams `{type:"stats",...}` frames; accepts `ping`/`status` |
+Milestone 5 — grow the corpus from the web:
+
+```bash
+# polite crawl of Wikipedia contents pages, training as it goes
+cargo run --release -- --crawl --crawl-pages 25 --crawl-depth 2 \
+    --crawl-delay-ms 1000 --crawl-state frontier.json --corpus-dir corpus/ \
+    --save model.hsg
+
+# resume where the last run stopped (visited set + queue persist in frontier.json)
+cargo run --release -- --load model.hsg --crawl --crawl-state frontier.json \
+    --corpus-dir corpus/ --save model.hsg
+
+# narrow to one article's neighbourhood
+cargo run --release -- --crawl \
+    --crawl-seeds https://en.wikipedia.org/wiki/Photosynthesis \
+    --crawl-pages 3 --crawl-depth 1
+```
+
+Crawl flags: `--crawl`, `--crawl-seeds`, `--crawl-hosts`, `--crawl-pages`,
+`--crawl-depth`, `--crawl-delay-ms`, `--crawl-state`, `--corpus-dir`.
+
+Safety properties (defaults, all enforced in `src/web.rs`):
+
+- **Allowlist only** — default `en.wikipedia.org`; off-list hosts, IP
+  literals, `localhost`, `.local`, `.internal`, and non-http(s) schemes are
+  refused before any request.
+- **robots.txt** — fetched and cached per host; `Disallow`/`Allow` use
+  longest-match, `Crawl-delay` raises the politeness floor.
+- **Manual redirects** — each hop is re-validated against the allowlist
+  (max 5 hops); no off-list redirect following.
+- **Politeness** — per-host delay `max(--crawl-delay-ms, robots Crawl-delay)`.
+- **Bounded** — `--crawl-pages`, `--crawl-depth`, links per page, page byte
+  cap, unsupported content types skipped, circuit breaker after N failures.
+- **Resumable** — frontier JSON (`visited` + `queue`) plus optional corpus
+  dir (`<hash>.txt` + `index.tsv`) so the dataset grows across runs.
+- **Read-only** — GET only, no cookies, no script execution, no POST bodies.
+
 ## Layout
 | File | Purpose |
 |---|---|
@@ -96,6 +138,8 @@ cargo run --release -- --train corpus.txt --serve --port 8080
 | `src/analogy.rs` | HDC role-filler bind/unbind, XOR vector analogies, relation transfer |
 | `src/dream.rs` | Gated dream cycle: synthetic bridges between structural twins |
 | `src/server.rs` | axum router: REST `/api/*`, WebSocket `/ws`, embedded assets |
+| `src/web.rs` | safe polite crawler: robots.txt, allowlist, SSRF guard, HTML extraction, frontier |
+| `tests/milestone5.rs` | M5 acceptance tests (safety defaults, robots, extraction, links, resume) |
 | `assets/index.html` | dark-mode dashboard (embedded via rust-embed) |
 | `tests/milestone1.rs` | M1 acceptance tests (recall, multi-hop, symbolic, gating) |
 | `tests/milestone2.rs` | M2 acceptance tests (parallel, consolidate, prune, persistence) |

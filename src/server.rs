@@ -165,6 +165,41 @@ struct SaveRequest {
 }
 
 #[derive(Deserialize)]
+struct CrawlRequest {
+    #[serde(default)]
+    seeds: Option<Vec<String>>,
+    #[serde(default)]
+    allowed_hosts: Option<Vec<String>>,
+    #[serde(default)]
+    max_pages: Option<usize>,
+    #[serde(default)]
+    max_depth: Option<u32>,
+    #[serde(default)]
+    delay_ms: Option<u64>,
+    #[serde(default)]
+    frontier_path: Option<String>,
+    #[serde(default)]
+    corpus_dir: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct CrawlResponse {
+    pages_fetched: usize,
+    pages_skipped: usize,
+    pages_failed: usize,
+    robots_blocked: usize,
+    links_queued: usize,
+    bytes_downloaded: u64,
+    tokens_ingested: usize,
+    visited_total: usize,
+    frontier_remaining: usize,
+    stopped_reason: String,
+    elapsed_ms: u128,
+    nodes: usize,
+    edges: usize,
+}
+
+#[derive(Deserialize)]
 struct GraphQuery {
     #[serde(default)]
     limit: Option<usize>,
@@ -192,6 +227,7 @@ pub fn router<const WORDS: usize>(state: Arc<AppState<WORDS>>) -> Router {
         .route("/api/prune", post(prune))
         .route("/api/save", post(save))
         .route("/api/load", post(load))
+        .route("/api/crawl", post(crawl_endpoint))
         .route("/api/graph", get(graph))
         .route("/api/node", get(node))
         .route("/ws", get(ws_handler))
@@ -430,6 +466,45 @@ async fn load<const WORDS: usize>(
     })))
 }
 
+async fn crawl_endpoint<const WORDS: usize>(
+    State(state): State<Arc<AppState<WORDS>>>,
+    Json(req): Json<CrawlRequest>,
+) -> Result<Json<CrawlResponse>, (StatusCode, String)> {
+    bump(&state);
+    let cfg = crate::web::CrawlConfig {
+        seeds: req
+            .seeds
+            .unwrap_or_else(|| crate::web::DEFAULT_SEEDS.iter().map(|s| s.to_string()).collect()),
+        allowed_hosts: req
+            .allowed_hosts
+            .unwrap_or_else(|| crate::web::DEFAULT_HOSTS.iter().map(|s| s.to_string()).collect()),
+        max_pages: req.max_pages.unwrap_or(25).min(500),
+        max_depth: req.max_depth.unwrap_or(2).min(4),
+        delay_ms: req.delay_ms.unwrap_or(1000).max(250),
+        frontier_path: req.frontier_path.map(std::path::PathBuf::from),
+        corpus_dir: req.corpus_dir.map(std::path::PathBuf::from),
+        ..Default::default()
+    };
+    let engine = state.engine();
+    let report = tokio::task::spawn_blocking(move || crate::web::crawl(&engine.graph, &cfg))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("crawl join error: {e}")))?;
+    Ok(Json(CrawlResponse {
+        pages_fetched: report.pages_fetched,
+        pages_skipped: report.pages_skipped,
+        pages_failed: report.pages_failed,
+        robots_blocked: report.robots_blocked,
+        links_queued: report.links_queued,
+        bytes_downloaded: report.bytes_downloaded,
+        tokens_ingested: report.tokens_ingested,
+        visited_total: report.visited_total,
+        frontier_remaining: report.frontier_remaining,
+        stopped_reason: report.stopped_reason,
+        elapsed_ms: report.elapsed_ms,
+        nodes: state.engine().graph.node_count(),
+        edges: state.engine().graph.edge_count(),
+    }))
+}
 async fn graph<const WORDS: usize>(
     State(state): State<Arc<AppState<WORDS>>>,
     Query(q): Query<GraphQuery>,
