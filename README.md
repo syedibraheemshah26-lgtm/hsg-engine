@@ -17,19 +17,21 @@ matrix multiplication and backpropagation with:
   (no synthetic edges, no bit-jitter, top-1); `> 0.0` unlocks controlled
   bit-jitter and synthetic dream bridges.
 ## Status
-**Milestones 1 + 2 complete.**
+**Milestones 1, 2 and 3 complete.**
 - Milestone 1: core engine, LSH graph, System-2 reasoning, symbolic triggers,
   acceptance tests.
 - Milestone 2: rayon multi-threaded ingestion (deterministic, chunk-boundary
   context + lookahead carried), recursive concept consolidation
   (depth 2..=4 AbstractSuperNodes), memory-cap pruning + cold spill log,
   `.hsg` binary persistence.
-- Milestone 3: gated Holographic Analogy & Creative Abstraction Layer
-  (`dream_cycle()`, synthetic bridges, vector analogies).
+- Milestone 3: gated Holographic Analogy & Creative Abstraction Layer ΓÇö
+  role-filler bind/unbind, exact XOR vector analogies, relation transfer,
+  and a gated dream cycle that synthesizes capped `Synthetic` bridges between
+  structurally equivalent "twin" tokens (never touching observed facts).
 - Milestone 4: axum REST/WS server + embedded dark-mode dashboard on :8080.
 ## Usage
 ```bash
-cargo test                         # 47 tests (34 unit + 5 m1 + 8 m2)
+cargo test                         # 62 tests (41 unit + 5 m1 + 8 m2 + 8 m3)
 cargo run --release -- --port 8080
 ```
 One-shot CLI demos:
@@ -49,6 +51,16 @@ cargo run --release -- --train corpus.txt --threads 8 --chunk 4096 \
 cargo run --release -- --load model.hsg --ram-mb 256 --prune-percent 50 \
     --prompt "Alice owns a red"
 ```
+Milestone 3 flags:
+```bash
+# gated dream cycle: synthesize synthetic bridges between twin tokens
+cargo run -- --train corpus.txt --dream --dream-bridges 64
+# exact XOR vector analogy a : b :: c : ?
+cargo run -- --train corpus.txt --analogy "Alice,Alice,Alice"
+# creative reasoning that may traverse synthetic bridges (strict = 0)
+cargo run -- --train corpus.txt --prompt "Alice owns a red" \
+    --thinking-steps 3 --creativity 800
+```
 ## Layout
 | File | Purpose |
 |---|---|
@@ -62,5 +74,8 @@ cargo run --release -- --load model.hsg --ram-mb 256 --prune-percent 50 \
 | `src/consolidate.rs` | Recursive concept super-node consolidation (depth 2..=4) |
 | `src/memory.rs` | RAM ceiling monitor (sysinfo RSS) + node/edge byte estimates |
 | `src/persist.rs` | `.hsg` binary save/load + cold-edge spill log |
+| `src/analogy.rs` | HDC role-filler bind/unbind, XOR vector analogies, relation transfer |
+| `src/dream.rs` | Gated dream cycle: synthetic bridges between structural twins |
 | `tests/milestone1.rs` | M1 acceptance tests (recall, multi-hop, symbolic, gating) |
 | `tests/milestone2.rs` | M2 acceptance tests (parallel, consolidate, prune, persistence) |
+| `tests/milestone3.rs` | M3 acceptance tests (dream gating, bind/unbind, analogies) |

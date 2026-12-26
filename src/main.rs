@@ -1,4 +1,5 @@
 use clap::Parser;
+use hsg_engine::dream::DreamConfig;
 use hsg_engine::ingest::{ingest_text, IngestConfig};
 use hsg_engine::memory::{MemoryMonitor, RamCeiling};
 use hsg_engine::persist::{load_hsg, save_hsg};
@@ -34,6 +35,15 @@ struct Args {
     /// Run recursive concept consolidation after training (depth 2..=4).
     #[arg(long, default_value_t = false)]
     consolidate: bool,
+    /// Run a gated dream cycle: synthesize synthetic bridges between twins.
+    #[arg(long, default_value_t = false)]
+    dream: bool,
+    /// Max synthetic bridges created by the dream cycle.
+    #[arg(long, default_value_t = 64)]
+    dream_bridges: usize,
+    /// Solve an analogy "a,b,c" (a : b :: c : ?) and print the nearest token.
+    #[arg(long)]
+    analogy: Option<String>,
     /// Save the trained graph to a binary `.hsg` file.
     #[arg(long)]
     save: Option<PathBuf>,
@@ -109,6 +119,19 @@ fn run<const WORDS: usize>(args: &Args, cfg: &ThinkConfig) {
             engine.graph.supernode_levels()
         );
     }
+    if args.dream {
+        let dream_cfg = DreamConfig {
+            max_bridges: args.dream_bridges,
+            ..Default::default()
+        };
+        let report = engine.dream(&dream_cfg);
+        eprintln!(
+            "dream cycle: {} twin pairs -> {} synthetic bridges ({} synthetic edges total)",
+            report.twin_pairs,
+            report.bridges_created,
+            engine.graph.synthetic_edge_count()
+        );
+    }
     if args.prune_percent > 0 {
         let target = monitor.ceiling() * args.prune_percent.min(100) / 100;
         let (edges, nodes) = engine.graph.prune(target);
@@ -129,11 +152,30 @@ fn run<const WORDS: usize>(args: &Args, cfg: &ThinkConfig) {
             Err(e) => eprintln!("failed to save {}: {e}", save.display()),
         }
     }
+    if let Some(spec) = &args.analogy {
+        let parts: Vec<&str> = spec.split(',').map(|s| s.trim()).collect();
+        if parts.len() != 3 {
+            eprintln!("--analogy expects three comma-separated tokens: a,b,c");
+        } else {
+            let r = engine.analogy(parts[0], parts[1], parts[2]);
+            match &r.answer {
+                Some(ans) => eprintln!(
+                    "analogy {}:{} :: {}:{} (distance {}, confidence {}ΓÇ░)",
+                    parts[0], parts[1], parts[2], ans, r.distance, r.confidence_permille
+                ),
+                None => eprintln!("analogy: no vocabulary candidate"),
+            }
+            println!("{}", r.answer.unwrap_or_default());
+        }
+    }
     if !args.prompt.is_empty() {
         let (answer, trace) = engine.think(&args.prompt, cfg);
         println!("{answer}");
         if let Some(trigger) = &trace.symbolic {
             eprintln!("[symbolic trigger] {:?}", trigger.kind());
+        }
+        if trace.used_synthetic {
+            eprintln!("[creative] answer used synthetic dream bridges");
         }
     }
     eprintln!("hsg-engine listening port {} (UI arrives in Milestone 4)", args.port);

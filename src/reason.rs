@@ -137,17 +137,23 @@ impl<const WORDS: usize> Engine<WORDS> {
 
     /// Candidate tokens reachable from a frontier of *token* nodes, ordered by
     /// integer activation score. Synthetic edges only when creativity > 0.
+    /// Returns `(ranked, used_synthetic)` so the trace reports synthetic use
+    /// honestly in System-1 as well as System-2.
     fn token_candidates(
         &self,
         frontier: &HashMap<NodeId, u64>,
         cfg: &ThinkConfig,
-    ) -> Vec<(NodeId, u64)> {
+    ) -> (Vec<(NodeId, u64)>, bool) {
         let allow_synthetic = cfg.creativity_permille > 0;
+        let mut used_synthetic = false;
         let mut scores: HashMap<NodeId, u64> = HashMap::new();
         for (&node, &score) in frontier {
             for nb in self.graph.outgoing(node, allow_synthetic) {
-                if nb.edge_type == EdgeType::Synthetic && nb.weight > SYNTHETIC_WEIGHT_CAP {
-                    continue;
+                if nb.edge_type == EdgeType::Synthetic {
+                    if nb.weight > SYNTHETIC_WEIGHT_CAP {
+                        continue;
+                    }
+                    used_synthetic = true;
                 }
                 let is_token = self
                     .graph
@@ -168,7 +174,7 @@ impl<const WORDS: usize> Engine<WORDS> {
         }
         let mut ranked: Vec<(NodeId, u64)> = scores.into_iter().collect();
         ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        ranked
+        (ranked, used_synthetic)
     }
 
     /// Score token candidates from an exact context match: the outgoing
@@ -179,10 +185,11 @@ impl<const WORDS: usize> Engine<WORDS> {
         cfg: &ThinkConfig,
         trace: Option<&mut ThoughtTrace>,
     ) -> Vec<(NodeId, u64)> {
+        let mut trace = trace;
         let q = self.context_vector(tokens);
         if let Some((ctx_node, _)) = self.best_context_node(&q) {
             self.graph.touch(ctx_node);
-            if let Some(tr) = trace {
+            if let Some(tr) = trace.as_deref_mut() {
                 tr.hops.push(HopTrace {
                     step: 0,
                     activated: vec![(
@@ -199,14 +206,22 @@ impl<const WORDS: usize> Engine<WORDS> {
             }
             let mut frontier = HashMap::new();
             frontier.insert(ctx_node, 1000u64);
-            return self.token_candidates(&frontier, cfg);
+            let (ranked, used_synthetic) = self.token_candidates(&frontier, cfg);
+            if let Some(tr) = trace.as_deref_mut() {
+                tr.used_synthetic |= used_synthetic;
+            }
+            return ranked;
         }
         // Fallback: direct continuation of the last prompt token.
         if let Some(last) = tokens.last() {
             if let Some(id) = self.graph.token_map.get(last.as_str()) {
                 let mut frontier = HashMap::new();
                 frontier.insert(*id, 500u64);
-                return self.token_candidates(&frontier, cfg);
+                let (ranked, used_synthetic) = self.token_candidates(&frontier, cfg);
+                if let Some(tr) = trace.as_deref_mut() {
+                    tr.used_synthetic |= used_synthetic;
+                }
+                return ranked;
             }
         }
         Vec::new()
@@ -408,6 +423,23 @@ impl<const WORDS: usize> Engine<WORDS> {
             pick -= *score;
         }
         Some(pool[0].0)
+    }
+
+    /// Run the gated dream cycle: synthesize synthetic bridges between
+    /// structurally equivalent ("twin") tokens. Returns the dream report.
+    pub fn dream(&self, cfg: &crate::dream::DreamConfig) -> crate::dream::DreamReport {
+        self.graph.dream_cycle(cfg)
+    }
+
+    /// Solve a canonical XOR analogy `a : b :: c : ?` against the graph
+    /// vocabulary. Returns the nearest token plus an honest confidence.
+    pub fn analogy(
+        &self,
+        a: &str,
+        b: &str,
+        c: &str,
+    ) -> crate::analogy::AnalogyResult<WORDS> {
+        crate::analogy::solve_analogy(&self.graph, a, b, c)
     }
 
     /// Answer a prompt: symbolic trigger first, then graph recall/reasoning.

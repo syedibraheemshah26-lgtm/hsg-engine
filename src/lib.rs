@@ -3,7 +3,9 @@
 //! Bitwise Hyperdimensional Computing + a self-growing Hebbian sparse graph +
 //! System-2 working-memory reasoning + deterministic symbolic triggers.
 
+pub mod analogy;
 pub mod consolidate;
+pub mod dream;
 pub mod graph;
 pub mod hypervector;
 pub mod ingest;
