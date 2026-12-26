@@ -1,0 +1,295 @@
+//! Recursive hierarchical abstraction ("concept super-nodes").
+//!
+//! Idle graph consolidation detects groups of nodes whose incoming/outgoing
+//! neighbours largely overlap — i.e. tokens/entities used in the same
+//! structural roles — and synthesizes parent AbstractSuperNodes up to three
+//! levels deep:
+//!
+//!   depth 2: Token    -> Category
+//!   depth 3: Category -> Theme
+//!   depth 4: Theme    -> Archetype
+//!
+//! The parent fingerprint is the majority bundle of the group's vectors, so
+//! unseen combinations of members resolve to a shared structural concept.
+
+use crate::graph::{EdgeType, Horizon, NodeId, SparseGraph};
+use crate::hypervector::HyperVector;
+use std::collections::{HashMap, HashSet};
+
+/// Overlap-similarity threshold (permille) for two nodes to be grouped.
+/// Overlap (inter / min(|a|,|b|)) is used rather than Jaccard because a node's
+/// structural signature is dominated by the shared "frame" neighbours while
+/// its unique content words differ.
+pub const CLUSTER_SIMILARITY_PERMILLE: u32 = 500;
+/// Minimum shared-neighbour set size to attempt a merge.
+pub const MIN_SIGNATURE_SIZE: usize = 2;
+/// Maximum number of clusters created in one consolidation pass.
+pub const MAX_CLUSTERS_PER_LEVEL: usize = 64;
+
+#[derive(Clone, Debug, Default)]
+pub struct ConsolidationReport {
+    pub created: Vec<(u8, usize, String)>, // (depth, member count, label)
+    pub total_created: usize,
+}
+
+/// Jaccard similarity of two neighbour sets in permille (integer only).
+pub fn jaccard_permille(a: &HashSet<NodeId>, b: &HashSet<NodeId>) -> u32 {
+    if a.is_empty() && b.is_empty() {
+        return 0;
+    }
+    let inter = a.intersection(b).count();
+    let union = a.union(b).count();
+    ((inter * 1000) / union.max(1)) as u32
+}
+
+/// Overlap coefficient (inter / min(|a|, |b|)) in permille.
+pub fn overlap_permille(a: &HashSet<NodeId>, b: &HashSet<NodeId>) -> u32 {
+    let min_len = a.len().min(b.len());
+    if min_len == 0 {
+        return 0;
+    }
+    let inter = a.intersection(b).count();
+    ((inter * 1000) / min_len) as u32
+}
+
+impl<const WORDS: usize> SparseGraph<WORDS> {
+    /// Build a structural signature for `node` from its observed
+    /// incoming + outgoing neighbours, excluding self loops and depth-1
+    /// context nodes (those are position-specific and would defeat overlap).
+    pub fn signature(&self, node: NodeId) -> HashSet<NodeId> {
+        let mut sig = HashSet::new();
+        let mut consider = |other: NodeId| {
+            if other == node {
+                return;
+            }
+            if let Some(n) = self.nodes.get(&other) {
+                if n.depth != 1 {
+                    sig.insert(other);
+                }
+            }
+        };
+        for nb in self.outgoing(node, false) {
+            consider(nb.node);
+        }
+        for nb in self.incoming(node, false) {
+            consider(nb.node);
+        }
+        sig
+    }
+
+    /// Run recursive consolidation: cluster depth-0 tokens into depth-2
+    /// category super-nodes, then depth-2 categories into depth-3 themes, then
+    /// depth-3 into depth-4 archetypes. Stops at `max_depth` (capped at 4) or
+    /// as soon as a level produces nothing (nothing to build deeper on).
+    pub fn consolidate_concepts(&self, max_depth: u8) -> ConsolidationReport {
+        let mut report = ConsolidationReport::default();
+        let max_depth = max_depth.clamp(2, 4);
+        // (source_depth, target_depth) pairs: tokens->categories, categories->themes, themes->archetypes.
+        let levels = [(0u8, 2u8), (2, 3), (3, 4)];
+        for (source_depth, target_depth) in levels {
+            if target_depth > max_depth {
+                break;
+            }
+            let created = self.consolidate_level(source_depth, target_depth, &mut report);
+            if created == 0 {
+                break;
+            }
+        }
+        report
+    }
+
+    /// Group nodes at `source_depth` by structural-signature overlap and
+    /// synthesize `target_depth` parent nodes. Returns the number created.
+    fn consolidate_level(
+        &self,
+        source_depth: u8,
+        target_depth: u8,
+        report: &mut ConsolidationReport,
+    ) -> usize {
+        // 1. Collect candidate nodes at this depth and their signatures.
+        let mut candidates: Vec<(NodeId, HashSet<NodeId>)> = Vec::new();
+        for n in self.nodes.iter() {
+            if n.depth == source_depth {
+                let sig = self.signature(n.id);
+                if sig.len() >= MIN_SIGNATURE_SIZE {
+                    candidates.push((n.id, sig));
+                }
+            }
+        }
+        if candidates.len() < 2 {
+            return 0;
+        }
+        // Deterministic order for reproducible cluster formation.
+        candidates.sort_by_key(|(id, _)| *id);
+
+        // 2. Greedy clustering: assign each node to the first existing cluster
+        //    whose representative signature is similar enough.
+        let mut clusters: Vec<(usize, Vec<NodeId>, HashSet<NodeId>)> = Vec::new();
+        for (id, sig) in &candidates {
+            let mut placed = false;
+            for (_rep_idx, members, rep_sig) in clusters.iter_mut() {
+                if overlap_permille(sig, rep_sig) >= CLUSTER_SIMILARITY_PERMILLE {
+                    members.push(*id);
+                    // Merge the signature into the representative set so the
+                    // cluster keeps growing coherently.
+                    for &s in sig {
+                        rep_sig.insert(s);
+                    }
+                    placed = true;
+                    break;
+                }
+            }
+            if !placed {
+                clusters.push((candidates.len(), vec![*id], sig.clone()));
+            }
+        }
+
+        // 3. Keep only clusters with at least 2 members; cap the count.
+        clusters.retain(|(_, members, _)| members.len() >= 2);
+        clusters.truncate(MAX_CLUSTERS_PER_LEVEL);
+
+        let mut created = 0usize;
+        for (_, members, _) in &clusters {
+            // Don't create duplicate parents for the exact same member set.
+            let label = self.cluster_label(members);
+            if self.has_supernode_for(target_depth, &label) {
+                continue;
+            }
+            let parent_vec = self.bundle_children(members);
+            let parent_id = self.alloc_node_labeled(
+                parent_vec,
+                None,
+                Some(label.clone()),
+                target_depth,
+            );
+            // Observed membership edges: parent -> member (IS_A / abstraction)
+            // and member -> parent (instance_of), tagged LongRange.
+            for &m in members {
+                if self.node_exists(m) {
+                    self.add_edge(parent_id, m, EdgeType::Observed, Horizon::LongRange);
+                    self.add_edge(m, parent_id, EdgeType::Observed, Horizon::LongRange);
+                }
+            }
+            report
+                .created
+                .push((target_depth, members.len(), label));
+            report.total_created += 1;
+            created += 1;
+        }
+        created
+    }
+
+    fn node_exists(&self, id: NodeId) -> bool {
+        self.nodes.contains_key(&id)
+    }
+
+    /// Majority-bundle of the children's vectors -> the parent's fingerprint.
+    fn bundle_children(&self, members: &[NodeId]) -> HyperVector<WORDS> {
+        let mut parts: Vec<HyperVector<WORDS>> = Vec::with_capacity(members.len());
+        for &m in members {
+            if let Some(n) = self.nodes.get(&m) {
+                parts.push(n.vector.clone());
+            }
+        }
+        if parts.is_empty() {
+            return HyperVector::zero();
+        }
+        HyperVector::bundle(&parts)
+    }
+
+    /// Deterministic label from the first few member tokens/ids.
+    fn cluster_label(&self, members: &[NodeId]) -> String {
+        let mut names: Vec<String> = members
+            .iter()
+            .take(3)
+            .map(|&id| {
+                self.nodes
+                    .get(&id)
+                    .map(|n| {
+                        n.token
+                            .clone()
+                            .or_else(|| n.label.clone())
+                            .unwrap_or_else(|| format!("n{id}"))
+                    })
+                    .unwrap_or_else(|| format!("n{id}"))
+            })
+            .collect();
+        names.sort();
+        format!("concept[{}]", names.join("+"))
+    }
+
+    fn has_supernode_for(&self, depth: u8, label: &str) -> bool {
+        self.nodes
+            .iter()
+            .any(|n| n.depth == depth && n.label.as_deref() == Some(label))
+    }
+
+    /// Read-only summary of super-node levels: returns the number of nodes at
+    /// depth 2, 3 and 4.
+    pub fn supernode_levels(&self) -> [usize; 3] {
+        let counts = self.node_depth_counts();
+        [counts[2], counts[3], counts[4]]
+    }
+}
+
+/// Group members of a node by common neighbour id (utility for reports).
+pub fn shared_neighbours(
+    a: &HashSet<NodeId>,
+    b: &HashSet<NodeId>,
+) -> HashMap<NodeId, usize> {
+    let mut out = HashMap::new();
+    for id in a.intersection(b) {
+        *out.entry(*id).or_insert(0) += 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tokenizer::{TokenKind, Tokenizer};
+
+    fn train(g: &SparseGraph<32>, text: &str) {
+        let toks: Vec<String> = Tokenizer::tokenize(text)
+            .into_iter()
+            .filter(|t| t.kind != TokenKind::Whitespace)
+            .map(|t| t.text)
+            .collect();
+        g.train_tokens(&toks);
+    }
+
+    #[test]
+    fn jaccard_is_integer_and_monotone() {
+        let a: HashSet<NodeId> = [1, 2, 3].into_iter().collect();
+        let b: HashSet<NodeId> = [1, 2, 3].into_iter().collect();
+        let c: HashSet<NodeId> = [1, 2, 4].into_iter().collect();
+        assert_eq!(jaccard_permille(&a, &b), 1000);
+        assert!(jaccard_permille(&a, &c) > 0);
+        assert!(jaccard_permille(&a, &c) < 1000);
+        assert_eq!(jaccard_permille(&a, &HashSet::new()), 0);
+    }
+
+    #[test]
+    fn consolidation_creates_category_supernodes() {
+        let g = SparseGraph::<32>::new(7);
+        // Tokens used in identical structural frames: X owns a Y.
+        train(&g, "Alice owns a red car.");
+        train(&g, "Bob owns a blue bike.");
+        train(&g, "Carol owns a green boat.");
+        let report = g.consolidate_concepts(4);
+        assert!(report.total_created > 0, "expected at least one super-node");
+        let levels = g.supernode_levels();
+        assert!(levels[0] > 0, "depth-2 category super-nodes expected: {levels:?}");
+    }
+
+    #[test]
+    fn consolidation_is_idempotent() {
+        let g = SparseGraph::<32>::new(8);
+        train(&g, "the cat sat on the mat.");
+        train(&g, "the dog sat on the rug.");
+        let first = g.consolidate_concepts(4);
+        let second = g.consolidate_concepts(4);
+        assert!(first.total_created > 0);
+        assert_eq!(second.total_created, 0, "second pass must not duplicate super-nodes");
+    }
+}

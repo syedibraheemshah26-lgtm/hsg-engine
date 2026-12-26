@@ -1,0 +1,287 @@
+//! Binary `.hsg` model snapshots via serde + bincode, plus a simple
+//! disk-backed cold-edge spill file.
+//!
+//! The `.hsg` format:
+//!   magic  : b"HSG1"        (4 bytes)
+//!   version: u32 LE         (1)
+//!   words  : u32 LE         (vector words: 16 / 32 / 64)
+//!   payload: bincode(GraphSnapshot<WORDS>)
+
+use crate::graph::{GraphSnapshot, SparseGraph};
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::Path;
+
+pub const HSG_MAGIC: &[u8; 4] = b"HSG1";
+pub const HSG_VERSION: u32 = 1;
+
+#[derive(Debug)]
+pub enum PersistError {
+    Io(std::io::Error),
+    BadMagic,
+    BadVersion(u32),
+    BadWidth { found: usize, expected: usize },
+    Encode(String),
+    Decode(String),
+}
+
+impl std::fmt::Display for PersistError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PersistError::Io(e) => write!(f, "io error: {e}"),
+            PersistError::BadMagic => write!(f, "not an .hsg file (bad magic)"),
+            PersistError::BadVersion(v) => write!(f, "unsupported .hsg version {v}"),
+            PersistError::BadWidth { found, expected } => {
+                write!(f, "snapshot bit width mismatch: file {found} bits, engine {expected} bits")
+            }
+            PersistError::Encode(e) => write!(f, "encode error: {e}"),
+            PersistError::Decode(e) => write!(f, "decode error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for PersistError {}
+
+impl From<std::io::Error> for PersistError {
+    fn from(e: std::io::Error) -> Self {
+        PersistError::Io(e)
+    }
+}
+
+/// Engine-level metadata pinned into the snapshot header.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SnapshotHeader {
+    pub words: u32,
+    pub seed: u64,
+    pub label: String,
+}
+
+/// Save a graph to `path` as a binary `.hsg` snapshot (atomic via tmp+rename).
+pub fn save_hsg<const WORDS: usize>(
+    graph: &SparseGraph<WORDS>,
+    path: &Path,
+    label: &str,
+) -> Result<(), PersistError> {
+    let snapshot = graph.to_snapshot();
+    let header = SnapshotHeader {
+        words: WORDS as u32,
+        seed: snapshot.seed,
+        label: label.to_string(),
+    };
+    let header_bytes = bincode::serialize(&header).map_err(|e| PersistError::Encode(e.to_string()))?;
+    let payload = bincode::serialize(&snapshot).map_err(|e| PersistError::Encode(e.to_string()))?;
+
+    let tmp = path.with_extension("hsg.tmp");
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    {
+        let mut file = File::create(&tmp)?;
+        file.write_all(HSG_MAGIC)?;
+        file.write_all(&HSG_VERSION.to_le_bytes())?;
+        file.write_all(&(header_bytes.len() as u32).to_le_bytes())?;
+        file.write_all(&header_bytes)?;
+        file.write_all(&payload)?;
+        file.flush()?;
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Load a graph from a binary `.hsg` snapshot.
+pub fn load_hsg<const WORDS: usize>(path: &Path) -> Result<(SparseGraph<WORDS>, SnapshotHeader), PersistError> {
+    let mut file = File::open(path)?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    if buf.len() < 12 || &buf[0..4] != HSG_MAGIC {
+        return Err(PersistError::BadMagic);
+    }
+    let version = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+    if version != HSG_VERSION {
+        return Err(PersistError::BadVersion(version));
+    }
+    let header_len = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
+    if buf.len() < 12 + header_len {
+        return Err(PersistError::Decode("truncated header".into()));
+    }
+    let header: SnapshotHeader = bincode::deserialize(&buf[12..12 + header_len])
+        .map_err(|e| PersistError::Decode(e.to_string()))?;
+    if header.words as usize != WORDS {
+        return Err(PersistError::BadWidth {
+            found: header.words as usize * 64,
+            expected: WORDS * 64,
+        });
+    }
+    let snapshot: GraphSnapshot<WORDS> = bincode::deserialize(&buf[12 + header_len..])
+        .map_err(|e| PersistError::Decode(e.to_string()))?;
+    Ok((SparseGraph::from_snapshot(snapshot), header))
+}
+
+/// Metadata-only probe for a `.hsg` file (no graph rebuild needed).
+pub fn read_header(path: &Path) -> Result<SnapshotHeader, PersistError> {
+    let mut file = File::open(path)?;
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic)?;
+    if &magic != HSG_MAGIC {
+        return Err(PersistError::BadMagic);
+    }
+    let mut version_buf = [0u8; 4];
+    file.read_exact(&mut version_buf)?;
+    let version = u32::from_le_bytes(version_buf);
+    if version != HSG_VERSION {
+        return Err(PersistError::BadVersion(version));
+    }
+    let mut len_buf = [0u8; 4];
+    file.read_exact(&mut len_buf)?;
+    let header_len = u32::from_le_bytes(len_buf) as usize;
+    let mut header_buf = vec![0u8; header_len];
+    file.read_exact(&mut header_buf)?;
+    bincode::deserialize(&header_buf).map_err(|e| PersistError::Decode(e.to_string()))
+}
+
+/// Append-only cold-edge spill log: pruned edges are written here so they can
+/// be replayed later instead of being lost when the RAM ceiling is hit.
+pub struct ColdStore {
+    path: std::path::PathBuf,
+}
+
+impl ColdStore {
+    pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Append spilled edges (ids + weight + tags) as length-prefixed bincode.
+    pub fn spill_edges(&self, edges: &[crate::graph::EdgeSnapshot]) -> Result<usize, PersistError> {
+        if edges.is_empty() {
+            return Ok(0);
+        }
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let bytes = bincode::serialize(edges).map_err(|e| PersistError::Encode(e.to_string()))?;
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        file.write_all(&(bytes.len() as u32).to_le_bytes())?;
+        file.write_all(&bytes)?;
+        file.flush()?;
+        Ok(edges.len())
+    }
+
+    /// Read back all spilled edge batches (empty if the file doesn't exist).
+    pub fn read_all(&self) -> Result<Vec<Vec<crate::graph::EdgeSnapshot>>, PersistError> {
+        if !self.path.exists() {
+            return Ok(Vec::new());
+        }
+        let mut buf = Vec::new();
+        File::open(&self.path)?.read_to_end(&mut buf)?;
+        let mut batches = Vec::new();
+        let mut i = 0usize;
+        while i + 4 <= buf.len() {
+            let len = u32::from_le_bytes(buf[i..i + 4].try_into().unwrap()) as usize;
+            i += 4;
+            if i + len > buf.len() {
+                break;
+            }
+            let batch: Vec<crate::graph::EdgeSnapshot> =
+                bincode::deserialize(&buf[i..i + len]).map_err(|e| PersistError::Decode(e.to_string()))?;
+            batches.push(batch);
+            i += len;
+        }
+        Ok(batches)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::{EdgeType, Horizon};
+    use crate::tokenizer::{TokenKind, Tokenizer};
+
+    fn temp_path(name: &str) -> std::path::PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!("hsg_test_{}_{}.hsg", name, std::process::id()));
+        p
+    }
+
+    fn train(g: &SparseGraph<32>, text: &str) {
+        let toks: Vec<String> = Tokenizer::tokenize(text)
+            .into_iter()
+            .filter(|t| t.kind != TokenKind::Whitespace)
+            .map(|t| t.text)
+            .collect();
+        g.train_tokens(&toks);
+    }
+
+    #[test]
+    fn save_and_load_round_trip() {
+        let g = SparseGraph::<32>::new(11);
+        train(&g, "Alice owns a red car. Bob owns a blue bike.");
+        g.consolidate_concepts(4);
+        let path = temp_path("roundtrip");
+        save_hsg(&g, &path, "test").unwrap();
+        let (loaded, header) = load_hsg::<32>(&path).unwrap();
+        assert_eq!(header.label, "test");
+        assert_eq!(header.words, 32);
+        assert_eq!(loaded.node_count(), g.node_count());
+        assert_eq!(loaded.edge_count(), g.edge_count());
+        assert_eq!(loaded.node_depth_counts(), g.node_depth_counts());
+        // A token lookup works after reload.
+        assert!(loaded.token_map.contains_key("Alice"));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn header_probe_matches() {
+        let g = SparseGraph::<32>::new(12);
+        train(&g, "probe test");
+        let path = temp_path("header");
+        save_hsg(&g, &path, "probe-label").unwrap();
+        let h = read_header(&path).unwrap();
+        assert_eq!(h.label, "probe-label");
+        assert_eq!(h.words, 32);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn width_mismatch_is_rejected() {
+        let g = SparseGraph::<32>::new(13);
+        train(&g, "width check");
+        let path = temp_path("width");
+        save_hsg(&g, &path, "w").unwrap();
+        match load_hsg::<16>(&path) {
+            Err(PersistError::BadWidth { found: 2048, expected: 1024 }) => {}
+            Err(other) => panic!("expected width mismatch, got error {other}"),
+            Ok(_) => panic!("expected width mismatch, got Ok"),
+        }
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cold_store_round_trips_spilled_edges() {
+        let dir = std::env::temp_dir().join(format!("hsg_cold_{}", std::process::id()));
+        let store = ColdStore::new(dir.join("cold.hsglog"));
+        let edges = vec![crate::graph::EdgeSnapshot {
+            from: 1,
+            to: 2,
+            edge_type: EdgeType::Observed,
+            horizon: Horizon::ShortRange,
+            weight: 5,
+        }];
+        assert_eq!(store.spill_edges(&edges).unwrap(), 1);
+        let all = store.read_all().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0][0].weight, 5);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

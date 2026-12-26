@@ -7,9 +7,12 @@
 
 use crate::hypervector::HyperVector;
 use crate::lsh::LshIndex;
+use crate::memory::{bytes_per_edge, bytes_per_node};
 use crate::tokenizer::Tokenizer;
+use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -25,7 +28,7 @@ pub fn context_match_radius<const WORDS: usize>() -> u32 {
     (HyperVector::<WORDS>::BITS as u32) / 16
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EdgeType {
     /// Edge witnessed directly in training data.
     Observed,
@@ -33,7 +36,7 @@ pub enum EdgeType {
     Synthetic,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Horizon {
     Immediate,
     ShortRange,
@@ -75,6 +78,9 @@ pub struct SparseGraph<const WORDS: usize> {
     out_edges: DashMap<NodeId, Vec<(NodeId, EdgeType, Horizon)>>,
     in_edges: DashMap<NodeId, Vec<(NodeId, EdgeType, Horizon)>>,
     lsh: RwLock<LshIndex<WORDS>>,
+    /// Serializes context-node resolution so concurrent rayon workers cannot
+    /// both miss on the same context vector and allocate duplicate nodes.
+    context_lock: parking_lot::Mutex<()>,
     next_id: AtomicU32,
     pub clock: AtomicU64,
     pub seed: u64,
@@ -89,6 +95,7 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
             out_edges: DashMap::new(),
             in_edges: DashMap::new(),
             lsh: RwLock::new(LshIndex::new(seed)),
+            context_lock: parking_lot::Mutex::new(()),
             next_id: AtomicU32::new(1),
             clock: AtomicU64::new(1),
             seed,
@@ -103,18 +110,61 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
         self.edges.len()
     }
 
+    /// Node counts broken down by hierarchy depth: [token, context, super-2, super-3, super-4].
+    pub fn node_depth_counts(&self) -> [usize; 5] {
+        let mut counts = [0usize; 5];
+        for n in self.nodes.iter() {
+            counts[n.depth.min(4) as usize] += 1;
+        }
+        counts
+    }
+
+    /// Edge counts broken down by provenance: (observed, synthetic).
+    pub fn edge_type_counts(&self) -> (usize, usize) {
+        let mut observed = 0usize;
+        let mut synthetic = 0usize;
+        for e in self.edges.iter() {
+            match e.edge_type {
+                EdgeType::Observed => observed += 1,
+                EdgeType::Synthetic => synthetic += 1,
+            }
+        }
+        (observed, synthetic)
+    }
+
+    /// Rough active-graph memory estimate in bytes.
+    pub fn estimated_bytes(&self) -> u64 {
+        (self.nodes.len() as u64) * bytes_per_node::<WORDS>()
+            + (self.edges.len() as u64) * bytes_per_edge()
+    }
+
     pub fn tick(&self) -> u64 {
         self.clock.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn alloc_node(&self, vector: HyperVector<WORDS>, token: Option<String>, depth: u8) -> NodeId {
+    pub fn alloc_node(
+        &self,
+        vector: HyperVector<WORDS>,
+        token: Option<String>,
+        depth: u8,
+    ) -> NodeId {
+        self.alloc_node_labeled(vector, token, None, depth)
+    }
+
+    pub fn alloc_node_labeled(
+        &self,
+        vector: HyperVector<WORDS>,
+        token: Option<String>,
+        label: Option<String>,
+        depth: u8,
+    ) -> NodeId {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let node = Arc::new(Node {
             id,
             vector: vector.clone(),
             token,
             depth,
-            label: None,
+            label,
             activation: AtomicU32::new(1),
             last_touch: AtomicU64::new(self.tick()),
         });
@@ -124,14 +174,22 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
     }
 
     /// Get or create the depth-0 node for a token string.
+    ///
+    /// Concurrency-safe: two rayon workers racing on the same token contend on
+    /// a single DashMap entry, so only one node is ever created per token.
     pub fn token_node(&self, token: &str) -> NodeId {
         if let Some(id) = self.token_map.get(token) {
             return *id;
         }
-        let vector = Tokenizer::encode::<WORDS>(token);
-        let id = self.alloc_node(vector, Some(token.to_string()), 0);
-        self.token_map.insert(token.to_string(), id);
-        id
+        match self.token_map.entry(token.to_string()) {
+            Entry::Occupied(e) => *e.get(),
+            Entry::Vacant(e) => {
+                let vector = Tokenizer::encode::<WORDS>(token);
+                let id = self.alloc_node(vector, Some(token.to_string()), 0);
+                e.insert(id);
+                id
+            }
+        }
     }
 
     /// Build the rolled holographic context vector for `context` tokens
@@ -152,7 +210,12 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
 
     /// Find the closest existing context node within the match radius, else
     /// allocate a new depth-1 node for this context vector.
+    ///
+    /// Serialized via `context_lock` so parallel ingestion (rayon) is
+    /// deterministic: two workers resolving the same context vector see the
+    /// same node instead of racing to allocate duplicates.
     pub fn find_or_create_context(&self, vector: &HyperVector<WORDS>) -> NodeId {
+        let _guard = self.context_lock.lock();
         let radius = context_match_radius::<WORDS>();
         let cands = self.lsh.read().candidates(vector);
         let mut best: Option<(NodeId, u32)> = None;
@@ -191,17 +254,24 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
     ) -> u32 {
         let key = (from, to, edge_type);
         let delta = delta.max(1);
-        if let Some(edge) = self.edges.get(&key) {
-            edge.weight.fetch_add(delta, Ordering::Relaxed) + delta
-        } else {
-            self.edges.insert(
-                key,
-                Edge {
+        // Scope the `edges` shard lock: it must be released before taking the
+        // adjacency locks, since `outgoing()`/`incoming()` acquire them in the
+        // opposite order (edges guard held -> adjacency lock would deadlock).
+        let inserted = match self.edges.entry(key) {
+            Entry::Occupied(edge) => {
+                edge.get().weight.fetch_add(delta, Ordering::Relaxed);
+                false
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(Edge {
                     weight: AtomicU32::new(delta),
                     edge_type,
                     horizon,
-                },
-            );
+                });
+                true
+            }
+        };
+        if inserted {
             self.out_edges
                 .entry(from)
                 .or_default()
@@ -210,8 +280,11 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
                 .entry(to)
                 .or_default()
                 .push((from, edge_type, horizon));
-            delta
         }
+        self.edges
+            .get(&key)
+            .map(|e| e.weight.load(Ordering::Relaxed))
+            .unwrap_or(delta)
     }
 
     pub fn edge_weight(&self, from: NodeId, to: NodeId, edge_type: EdgeType) -> u32 {
@@ -311,15 +384,132 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
         }
     }
 
-    /// Single-pass Hebbian training over a token stream (whitespace excluded).
+    /// Remove a single edge (all bookkeeping). Used by pruning.
+    pub fn remove_edge(&self, from: NodeId, to: NodeId, edge_type: EdgeType) -> bool {
+        let removed = self.edges.remove(&(from, to, edge_type)).is_some();
+        if removed {
+            if let Some(mut list) = self.out_edges.get_mut(&from) {
+                list.retain(|&(n, t, _)| !(n == to && t == edge_type));
+            }
+            if let Some(mut list) = self.in_edges.get_mut(&to) {
+                list.retain(|&(n, t, _)| !(n == from && t == edge_type));
+            }
+        }
+        removed
+    }
+
+    /// Remove a node and every incident edge. Used by pruning.
+    pub fn remove_node(&self, node: NodeId) -> bool {
+        let Some((_, n)) = self.nodes.remove(&node) else {
+            return false;
+        };
+        if let Some(tok) = &n.token {
+            self.token_map.remove(tok);
+        }
+        let neighbors: Vec<(NodeId, EdgeType)> = self
+            .outgoing(node, true)
+            .into_iter()
+            .map(|nb| (nb.node, nb.edge_type))
+            .chain(
+                self.incoming(node, true)
+                    .into_iter()
+                    .map(|nb| (nb.node, nb.edge_type)),
+            )
+            .collect();
+        for (other, et) in neighbors {
+            self.edges.remove(&(node, other, et));
+            self.edges.remove(&(other, node, et));
+            if let Some(mut list) = self.out_edges.get_mut(&other) {
+                list.retain(|&(n, t, _)| !(n == node && t == et));
+            }
+            if let Some(mut list) = self.in_edges.get_mut(&other) {
+                list.retain(|&(n, t, _)| !(n == node && t == et));
+            }
+        }
+        self.out_edges.remove(&node);
+        self.in_edges.remove(&node);
+        true
+    }
+
+    /// Memory-cap pruning. Drops the weakest/stalest edges first, then cold
+    /// nodes, until the estimated footprint is below `target_bytes`.
     ///
-    /// For every position:
-    ///  1. roll the holographic context vector over the preceding window,
-    ///  2. resolve it to a context node via LSH (allocate if novel),
-    ///  3. strengthen the context->next-token Observed edge,
-    ///  4. strengthen forward token co-occurrence edges in the sentence window.
+    /// Returns `(edges_removed, nodes_removed)`.
+    pub fn prune(&self, target_bytes: u64) -> (usize, usize) {
+        if self.estimated_bytes() <= target_bytes {
+            return (0, 0);
+        }
+        // Deterministic ordering: weakest weight first, then oldest edge.
+        let mut all_edges: Vec<(NodeId, NodeId, EdgeType, u32)> = self
+            .edges
+            .iter()
+            .map(|e| {
+                let (from, to, et) = *e.key();
+                (from, to, et, e.weight.load(Ordering::Relaxed))
+            })
+            .collect();
+        all_edges.sort_by_key(|&(f, t, et, w)| (w, f, t, et as u8));
+
+        let mut edges_removed = 0usize;
+        for (from, to, et, _) in all_edges {
+            if self.estimated_bytes() <= target_bytes {
+                break;
+            }
+            if self.remove_edge(from, to, et) {
+                edges_removed += 1;
+            }
+        }
+
+        // Still over budget: drop the lowest-activation context nodes.
+        let mut nodes_removed = 0usize;
+        if self.estimated_bytes() > target_bytes {
+            let mut candidates: Vec<(u32, u64, NodeId, u8)> = self
+                .nodes
+                .iter()
+                .map(|n| {
+                    (
+                        n.activation.load(Ordering::Relaxed),
+                        n.last_touch.load(Ordering::Relaxed),
+                        *n.key(),
+                        n.depth,
+                    )
+                })
+                .collect();
+            // Never evict depth-0 token nodes (they carry the vocabulary).
+            candidates.retain(|&(_, _, _, depth)| depth > 0);
+            candidates.sort_by_key(|&(act, touch, id, _)| (act, touch, id));
+            for (_, _, id, _) in candidates {
+                if self.estimated_bytes() <= target_bytes {
+                    break;
+                }
+                if self.remove_node(id) {
+                    nodes_removed += 1;
+                }
+            }
+        }
+        (edges_removed, nodes_removed)
+    }
+
+    /// Single-pass Hebbian training over a token stream (whitespace excluded).
     pub fn train_tokens(&self, tokens: &[String]) {
-        let mut context: Vec<String> = Vec::with_capacity(CONTEXT_WINDOW);
+        self.train_chunk(tokens, &[], &[]);
+    }
+
+    /// Train a contiguous token chunk. `prior_context` carries the preceding
+    /// token window across chunk boundaries so parallel chunks (rayon) keep
+    /// consistent context edges; `lookahead` carries the following
+    /// `COOCCURRENCE_WINDOW - 1` tokens so cross-chunk co-occurrence edges are
+    /// still produced. Both may be empty for whole-stream training.
+    pub fn train_chunk(&self, tokens: &[String], prior_context: &[String], lookahead: &[String]) {
+        let mut context: Vec<String> = prior_context
+            .iter()
+            .rev()
+            .take(CONTEXT_WINDOW)
+            .rev()
+            .cloned()
+            .collect();
+        let tail = lookahead.len().min(COOCCURRENCE_WINDOW - 1);
+        let lookahead = &lookahead[..tail];
         for (i, token) in tokens.iter().enumerate() {
             let tok_node = self.token_node(token);
             if !context.is_empty() {
@@ -329,14 +519,21 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
                 self.touch(ctx_node);
             }
             // Forward co-occurrence edges within the sentence window, weighted
-            // by token distance (adjacent pairs bind strongest).
-            let end = (i + COOCCURRENCE_WINDOW).min(tokens.len());
-            for (offset, next) in tokens[i + 1..end].iter().enumerate() {
+            // by token distance (adjacent pairs bind strongest). The window
+            // reads through the chunk boundary into `lookahead`.
+            let combined_len = tokens.len() + lookahead.len();
+            let end = (i + COOCCURRENCE_WINDOW).min(combined_len);
+            for idx in (i + 1)..end {
+                let next = if idx < tokens.len() {
+                    &tokens[idx]
+                } else {
+                    &lookahead[idx - tokens.len()]
+                };
                 if is_sentence_break(next) {
                     break;
                 }
                 let to = self.token_node(next);
-                let dist = offset + 1;
+                let dist = idx - i;
                 let delta = (COOCCURRENCE_WINDOW + 1 - dist) as u32;
                 self.add_edge_delta(tok_node, to, EdgeType::Observed, Horizon::ShortRange, delta);
             }
@@ -375,11 +572,127 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
         }
         next
     }
+
+    /// Serialize the full graph to a plain snapshot (used by `.hsg` persistence).
+    pub fn to_snapshot(&self) -> GraphSnapshot<WORDS> {
+        let mut nodes: Vec<NodeSnapshot<WORDS>> = self
+            .nodes
+            .iter()
+            .map(|n| NodeSnapshot {
+                id: n.id,
+                vector: n.vector.clone(),
+                token: n.token.clone(),
+                label: n.label.clone(),
+                depth: n.depth,
+                activation: n.activation.load(Ordering::Relaxed),
+                last_touch: n.last_touch.load(Ordering::Relaxed),
+            })
+            .collect();
+        nodes.sort_by_key(|n| n.id);
+        let mut edges: Vec<EdgeSnapshot> = self
+            .edges
+            .iter()
+            .map(|e| {
+                let (from, to, edge_type) = *e.key();
+                EdgeSnapshot {
+                    from,
+                    to,
+                    edge_type,
+                    horizon: e.horizon,
+                    weight: e.weight.load(Ordering::Relaxed),
+                }
+            })
+            .collect();
+        edges.sort_by_key(|e| (e.from, e.to, e.edge_type as u8));
+        GraphSnapshot {
+            seed: self.seed,
+            clock: self.clock.load(Ordering::Relaxed),
+            next_id: self.next_id.load(Ordering::Relaxed),
+            nodes,
+            edges,
+        }
+    }
+
+    /// Rebuild a graph from a snapshot. Rebuilds the LSH index too.
+    pub fn from_snapshot(snapshot: GraphSnapshot<WORDS>) -> Self {
+        let graph = Self::new(snapshot.seed);
+        for node in snapshot.nodes {
+            let arc = Arc::new(Node {
+                id: node.id,
+                vector: node.vector.clone(),
+                token: node.token.clone(),
+                depth: node.depth,
+                label: node.label,
+                activation: AtomicU32::new(node.activation),
+                last_touch: AtomicU64::new(node.last_touch),
+            });
+            graph.nodes.insert(node.id, arc);
+            if let Some(tok) = node.token {
+                graph.token_map.insert(tok, node.id);
+            }
+            graph.lsh.write().insert(node.id, &node.vector);
+        }
+        for edge in snapshot.edges {
+            graph.edges.insert(
+                (edge.from, edge.to, edge.edge_type),
+                Edge {
+                    weight: AtomicU32::new(edge.weight),
+                    edge_type: edge.edge_type,
+                    horizon: edge.horizon,
+                },
+            );
+            graph
+                .out_edges
+                .entry(edge.from)
+                .or_default()
+                .push((edge.to, edge.edge_type, edge.horizon));
+            graph
+                .in_edges
+                .entry(edge.to)
+                .or_default()
+                .push((edge.from, edge.edge_type, edge.horizon));
+        }
+        graph.next_id.store(snapshot.next_id, Ordering::Relaxed);
+        graph.clock.store(snapshot.clock, Ordering::Relaxed);
+        graph
+    }
 }
 
 /// Tokens that terminate a sentence (co-occurrence does not cross these).
 pub fn is_sentence_break(token: &str) -> bool {
     matches!(token, "." | "!" | "?" | ";" | "\n")
+}
+
+/// Persisted node record.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NodeSnapshot<const WORDS: usize> {
+    pub id: NodeId,
+    pub vector: HyperVector<WORDS>,
+    pub token: Option<String>,
+    pub label: Option<String>,
+    pub depth: u8,
+    pub activation: u32,
+    pub last_touch: u64,
+}
+
+/// Persisted edge record.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EdgeSnapshot {
+    pub from: NodeId,
+    pub to: NodeId,
+    pub edge_type: EdgeType,
+    pub horizon: Horizon,
+    pub weight: u32,
+}
+
+/// Full graph snapshot for binary `.hsg` persistence.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GraphSnapshot<const WORDS: usize> {
+    pub seed: u64,
+    pub clock: u64,
+    pub next_id: NodeId,
+    pub nodes: Vec<NodeSnapshot<WORDS>>,
+    pub edges: Vec<EdgeSnapshot>,
 }
 
 #[cfg(test)]
