@@ -70,6 +70,27 @@
   .kpi .k { font-size: 9px; color: var(--muted); text-transform: uppercase; letter-spacing: .8px; }
   .kpi.ok .v { color: var(--accent-2); }
 
+  /* ---------- readiness strip (compact segmented progress bar) ---------- */
+  .readiness-strip { display: flex; align-items: center; gap: 12px; padding: 7px 20px;
+    border-bottom: 1px solid var(--border); background: var(--panel-2); }
+  .readiness-strip .rlabel { font-size: 9px; color: var(--muted); text-transform: uppercase;
+    letter-spacing: .8px; white-space: nowrap; }
+  .readiness { flex: 1; min-width: 0; cursor: default; }
+  .readiness .bar { position: relative; height: 5px; border-radius: 999px; background: #1a2436; }
+  .readiness .fill { position: absolute; left: 0; top: 0; height: 100%; border-radius: 999px;
+    background: linear-gradient(90deg, #2b5bb8, #38d39f); transition: width .35s; }
+  .readiness .ticks { position: absolute; inset: 0; }
+  .readiness .tick { position: absolute; top: -2px; width: 2px; height: 9px; background: #33425c;
+    transform: translateX(-1px); }
+  .readiness .tick.done { background: var(--accent-2); }
+  .readiness .tick.active { background: var(--accent); box-shadow: 0 0 6px var(--accent);
+    top: -3px; height: 11px; }
+  .readiness .labels { position: relative; height: 12px; margin-top: 4px; }
+  .readiness .lab { position: absolute; top: 0; font-size: 9px; font-family: var(--mono);
+    color: var(--muted); white-space: nowrap; }
+  .readiness .lab.active { color: var(--accent); font-weight: 650; }
+  .readiness .lab.done { color: #5d8a7a; }
+
   .jobbar { display: none; align-items: center; gap: 12px; padding: 9px 20px;
     border-bottom: 1px solid var(--border); background: #101a2b; }
   .jobbar.on { display: flex; }
@@ -160,6 +181,20 @@
     <div class="kpi"><span class="v" id="sSyn">-</span><span class="k">Dreamt</span></div>
     <div class="kpi"><span class="v" id="sBytes">-</span><span class="k">Size</span></div>
     <div class="kpi"><span class="v" id="sRss">-</span><span class="k">RAM</span></div>
+    <div class="kpi ok"><span class="v" id="sVerified">-</span><span class="k">Verified</span></div>
+    <div class="kpi"><span class="v" id="sFrames">-</span><span class="k">Frames</span></div>
+    <div class="kpi"><span class="v" id="sPatterns">-</span><span class="k">Patterns</span></div>
+  </div>
+
+  <div class="readiness-strip">
+    <span class="rlabel">Readiness</span>
+    <div class="readiness" id="readiness" title="">
+      <div class="bar">
+        <div class="fill" id="readyFill" style="width:0%"></div>
+        <div class="ticks" id="readyTicks"></div>
+      </div>
+      <div class="labels" id="readyLabels"></div>
+    </div>
   </div>
 
   <div class="jobbar" id="jobbar">
@@ -351,6 +386,89 @@ $('btnRename').onclick = async () => {
   } catch (err) { toast(err.message, true); }
 };
 
+/* ---------------- readiness checkpoints ---------------- */
+const fmtK = (n) => n >= 1000 ? (n % 1000 === 0 ? (n / 1000) + 'k' : (n / 1000).toFixed(1) + 'k') : String(n);
+
+// Base learning stages (triples & syntax frames required).
+function baseStages() {
+  return [
+    { name: 'Seed', t: 0, f: 0 },
+    { name: 'Apprentice', t: 500, f: 20 },
+    { name: 'Conversational', t: 5000, f: 100 },
+    { name: 'Expert', t: 25000, f: 500 },
+  ];
+}
+
+// Stage list scaled to the model's current size: fixed base stages plus
+// extension targets (50k, 100k, 250k, ...) that keep doubling past Expert.
+function readinessStages(triples, frames) {
+  const stages = baseStages();
+  const ext = [50000, 100000, 250000];
+  let last = ext[ext.length - 1];
+  while (last < Math.max(triples, frames * 50) * 2) {
+    last *= 2;
+    ext.push(last);
+  }
+  for (const t of ext) {
+    stages.push({ name: fmtK(t) + '+', t, f: Math.round(t / 50) });
+  }
+  return stages;
+}
+
+// Fraction 0..1 from `a` to `b` on both axes (the bottleneck axis decides, so a
+// stage only counts as reached when both triples and frames qualify).
+function stageProgress(cur, a, b) {
+  const pt = b.t > a.t ? (cur.t - a.t) / (b.t - a.t) : 1;
+  const pf = b.f > a.f ? (cur.f - a.f) / (b.f - a.f) : 1;
+  return Math.max(0, Math.min(1, Math.min(pt, pf)));
+}
+
+function renderReadiness(triples, frames) {
+  const stages = readinessStages(triples, frames);
+  const cur = { t: triples, f: frames };
+  let active = 0;
+  for (let i = 0; i < stages.length; i++) {
+    if (triples >= stages[i].t && frames >= stages[i].f) active = i;
+  }
+  const next = Math.min(active + 1, stages.length - 1);
+  const within = active < stages.length - 1 ? stageProgress(cur, stages[active], stages[next]) : 1;
+
+  // Visible window: Seed .. one stage past the next target (keeps ticks tight).
+  const end = Math.min(stages.length - 1, Math.max(3, next + 1));
+  const vis = stages.slice(0, end + 1);
+  const segs = Math.max(1, vis.length - 1);
+  const fillFrac = (active + within) / segs;
+
+  const ticksEl = $('readyTicks'), labelsEl = $('readyLabels');
+  ticksEl.innerHTML = '';
+  labelsEl.innerHTML = '';
+  vis.forEach((st, i) => {
+    const pos = (i / segs) * 100;
+    const tick = document.createElement('div');
+    tick.className = 'tick' + (i < active ? ' done' : i === active ? ' active' : '');
+    tick.style.left = pos + '%';
+    ticksEl.appendChild(tick);
+    const lab = document.createElement('div');
+    lab.className = 'lab' + (i < active ? ' done' : i === active ? ' active' : '');
+    lab.style.left = pos + '%';
+    lab.textContent = st.name;
+    labelsEl.appendChild(lab);
+  });
+  $('readyFill').style.width = Math.max(0, Math.min(100, fillFrac * 100)) + '%';
+
+  const tooltip = $('readiness');
+  if (active >= stages.length - 1) {
+    tooltip.title = `Max stage reached: ${fmtNum(triples)} triples, ${fmtNum(frames)} frames`;
+  } else {
+    const tgt = stages[next];
+    const needT = Math.max(0, tgt.t - triples);
+    const needF = Math.max(0, tgt.f - frames);
+    tooltip.title = `Current: ${stages[active].name} (${fmtNum(triples)} triples, ${fmtNum(frames)} frames). ` +
+      `Next: ${tgt.name} - ${fmtNum(tgt.t)} triples & ${fmtNum(tgt.f)} frames ` +
+      `(need ${fmtNum(needT)} triples, ${fmtNum(needF)} frames).`;
+  }
+}
+
 /* ---------------- status ---------------- */
 function applyStats(s) {
   if (s.nodes != null) $('sNodes').textContent = fmtNum(s.nodes);
@@ -360,6 +478,12 @@ function applyStats(s) {
   if (s.synthetic_edges != null) $('sSyn').textContent = fmtNum(s.synthetic_edges);
   if (s.estimated_bytes != null) $('sBytes').textContent = fmtBytes(s.estimated_bytes);
   if (s.rss_bytes != null) $('sRss').textContent = fmtBytes(s.rss_bytes);
+  if (s.verified_triples != null) $('sVerified').textContent = fmtNum(s.verified_triples);
+  if (s.syntax_frames != null) $('sFrames').textContent = fmtNum(s.syntax_frames);
+  if (s.analogy_patterns != null) $('sPatterns').textContent = fmtNum(s.analogy_patterns);
+  if (s.verified_triples != null || s.syntax_frames != null) {
+    renderReadiness(s.verified_triples ?? 0, s.syntax_frames ?? 0);
+  }
   if (s.label || s.uptime_ms != null) {
     $('headerSub').textContent = `uptime ${Math.round((s.uptime_ms ?? 0)/1000)}s · ${s.requests ?? 0} requests`;
   }

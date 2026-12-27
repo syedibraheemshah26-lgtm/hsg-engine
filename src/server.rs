@@ -95,6 +95,51 @@ pub struct AppState<const WORDS: usize> {
     pub job: parking_lot::Mutex<Option<Arc<Job>>>,
     /// Autosave the open model to `models_dir` when a job finishes.
     pub autosave: std::sync::atomic::AtomicBool,
+    /// Cached cognitive counters (`verified_triples`, `syntax_frames`,
+    /// `analogy_patterns`) keyed by the graph mutation signature so repeated
+    /// `/api/status` / WS polls do not re-scan the graph.
+    cognitive_cache: parking_lot::Mutex<Option<(CognitiveSignature, CognitiveCounters)>>,
+}
+
+/// Cheap signature of graph size + epoch used to invalidate the cognitive cache.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CognitiveSignature {
+    nodes: usize,
+    edges: usize,
+    epoch: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct CognitiveCounters {
+    verified_triples: usize,
+    syntax_frames: usize,
+    analogy_patterns: usize,
+}
+
+/// Compute the three cognitive counters from the graph. Raw integer scans only.
+fn compute_cognitive_counters<const WORDS: usize>(
+    g: &crate::graph::SparseGraph<WORDS>,
+) -> CognitiveCounters {
+    let triples = crate::analogy::extract_triples(g, usize::MAX);
+    let verified_triples = triples
+        .iter()
+        .filter(|t| {
+            match (
+                g.token_map.get(t.subject.as_str()).map(|v| *v.value()),
+                g.token_map.get(t.object.as_str()).map(|v| *v.value()),
+            ) {
+                (Some(s_id), Some(o_id)) => g.state_fact_is_current(s_id, o_id, &t.relation),
+                _ => true,
+            }
+        })
+        .count();
+    let syntax_frames = crate::discourse::extract_discourse(g, usize::MAX).frames.len();
+    let analogy_patterns = AnalogyIndex::<WORDS>::from_graph(g, usize::MAX).len();
+    CognitiveCounters {
+        verified_triples,
+        syntax_frames,
+        analogy_patterns,
+    }
 }
 
 impl<const WORDS: usize> AppState<WORDS> {
@@ -109,7 +154,31 @@ impl<const WORDS: usize> AppState<WORDS> {
             model: parking_lot::Mutex::new("default".into()),
             job: parking_lot::Mutex::new(None),
             autosave: std::sync::atomic::AtomicBool::new(true),
+            cognitive_cache: parking_lot::Mutex::new(None),
         }
+    }
+
+    /// Cognitive counters for the current graph, cached until the graph's
+    /// size/epoch signature changes. Computes:
+    ///  - `verified_triples`: active (non-superseded) Observed triples
+    ///  - `syntax_frames`: unique grammatical templates in the discourse model
+    ///  - `analogy_patterns`: transformation vectors in the analogy index
+    fn cognitive_counters(&self) -> CognitiveCounters {
+        let engine = self.engine();
+        let g = &engine.graph;
+        let sig = CognitiveSignature {
+            nodes: g.node_count(),
+            edges: g.edge_count(),
+            epoch: g.epoch(),
+        };
+        if let Some((cached_sig, counters)) = *self.cognitive_cache.lock() {
+            if cached_sig == sig {
+                return counters;
+            }
+        }
+        let counters = compute_cognitive_counters(g);
+        *self.cognitive_cache.lock() = Some((sig, counters));
+        counters
     }
 
     pub fn with_models_dir(mut self, dir: impl Into<PathBuf>) -> Self {
@@ -130,6 +199,7 @@ impl<const WORDS: usize> AppState<WORDS> {
     /// Swap in a newly loaded graph (used by `/api/load`).
     pub fn replace_engine(&self, graph: crate::graph::SparseGraph<WORDS>) {
         *self.engine.write() = Arc::new(Engine { graph });
+        *self.cognitive_cache.lock() = None;
     }
 
     /// Save the current graph to `models_dir/<model>.hsg` (best effort).
@@ -201,6 +271,12 @@ struct StatusResponse {
     uptime_ms: u128,
     requests: u64,
     tokens: usize,
+    /// Active (non-superseded) Observed triples.
+    verified_triples: usize,
+    /// Unique grammatical templates in the discourse model.
+    syntax_frames: usize,
+    /// Transformation vectors in the analogy index.
+    analogy_patterns: usize,
 }
 
 #[derive(Deserialize)]
@@ -440,6 +516,7 @@ async fn status<const WORDS: usize>(State(state): State<Arc<AppState<WORDS>>>) -
     let g = &engine.graph;
     let (observed, synthetic) = g.edge_type_counts();
     let rss = state.monitor.sample_rss();
+    let cog = state.cognitive_counters();
     Json(StatusResponse {
         status: "ok",
         bits: WORDS * 64,
@@ -456,6 +533,9 @@ async fn status<const WORDS: usize>(State(state): State<Arc<AppState<WORDS>>>) -
         uptime_ms: state.started_at.elapsed().as_millis(),
         requests: state.requests.load(Ordering::Relaxed),
         tokens: g.token_map.len(),
+        verified_triples: cog.verified_triples,
+        syntax_frames: cog.syntax_frames,
+        analogy_patterns: cog.analogy_patterns,
     })
 }
 
@@ -1249,6 +1329,7 @@ async fn ws_loop<const WORDS: usize>(mut socket: WebSocket, state: Arc<AppState<
                 let engine = state.engine();
     let g = &engine.graph;
                 let (observed, synthetic) = g.edge_type_counts();
+                let cog = state.cognitive_counters();
                 let payload = serde_json::json!({
                     "type": "stats",
                     "nodes": g.node_count(),
@@ -1260,6 +1341,9 @@ async fn ws_loop<const WORDS: usize>(mut socket: WebSocket, state: Arc<AppState<
                     "rss_bytes": state.monitor.last_rss(),
                     "requests": state.requests.load(Ordering::Relaxed),
                     "uptime_ms": state.started_at.elapsed().as_millis(),
+                    "verified_triples": cog.verified_triples,
+                    "syntax_frames": cog.syntax_frames,
+                    "analogy_patterns": cog.analogy_patterns,
                 });
                 if socket
                     .send(Message::Text(payload.to_string()))
