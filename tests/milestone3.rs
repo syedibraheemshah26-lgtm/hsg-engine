@@ -2,7 +2,7 @@
 //! HDC role-filler binding/unbinding and vector analogies.
 
 use hsg_engine::analogy::{
-    confidence_permille, decode_slot, encode_fact, relation_vector, solve_analogy, transfer,
+    confidence_permille, decode_slot, encode_fact, relation_vector, transfer,
 };
 use hsg_engine::dream::{DreamConfig, DreamReport};
 use hsg_engine::graph::EdgeType;

@@ -13,13 +13,21 @@
 //! `GraphSnapshotLegacy` and are upgraded to v3 (edges get `SchemaMask::NONE`
 //! and epoch 1, the graph epoch becomes 1). v1 and v2 remain readable.
 
-use crate::graph::{GraphSnapshot, GraphSnapshotLegacy, SparseGraph};
+use crate::graph::{
+    EdgeSnapshot, GraphSnapshot, GraphSnapshotLegacy, NodeSnapshot, SparseGraph,
+    TemporalStateSnapshot,
+};
+use crate::hypervector::HyperVector;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
 
 pub const HSG_MAGIC: &[u8; 4] = b"HSG1";
+/// Marks a trailing temporal-state section after the graph payload. Readers
+/// that predate the trailer ignore trailing bytes (bincode stops at the end of
+/// the graph snapshot), so files stay v3-compatible.
+const STATE_MAGIC: &[u8; 4] = b"HSGS";
 pub const HSG_VERSION: u32 = 3;
 /// Version 2 header carried node/edge counts but no epoch and its payload had
 /// untyped edges.
@@ -139,6 +147,7 @@ pub fn save_hsg<const WORDS: usize>(
     };
     let header_bytes = bincode::serialize(&header).map_err(|e| PersistError::Encode(e.to_string()))?;
     let payload = bincode::serialize(&snapshot).map_err(|e| PersistError::Encode(e.to_string()))?;
+    let state_trailer = encode_state_trailer(&graph.temporal_state_snapshot());
 
     let tmp = path.with_extension("hsg.tmp");
     if let Some(parent) = path.parent() {
@@ -153,6 +162,7 @@ pub fn save_hsg<const WORDS: usize>(
         file.write_all(&(header_bytes.len() as u32).to_le_bytes())?;
         file.write_all(&header_bytes)?;
         file.write_all(&payload)?;
+        file.write_all(&state_trailer)?;
         file.flush()?;
     }
     fs::rename(&tmp, path)?;
@@ -187,18 +197,229 @@ pub fn load_hsg<const WORDS: usize>(path: &Path) -> Result<(SparseGraph<WORDS>, 
         });
     }
     let payload = &buf[12 + header_len..];
+    let (graph_payload, state) = split_state_trailer(payload);
     let snapshot: GraphSnapshot<WORDS> = if version == HSG_VERSION {
-        bincode::deserialize(payload).map_err(|e| PersistError::Decode(e.to_string()))?
+        bincode::deserialize(graph_payload).map_err(|e| PersistError::Decode(e.to_string()))?
     } else {
         let legacy: GraphSnapshotLegacy<WORDS> =
-            bincode::deserialize(payload).map_err(|e| PersistError::Decode(e.to_string()))?;
+            bincode::deserialize(graph_payload).map_err(|e| PersistError::Decode(e.to_string()))?;
         let upgraded = legacy.upgrade();
         if header.epoch.is_none() {
             header.epoch = Some(1);
         }
         upgraded
     };
-    Ok((SparseGraph::from_snapshot(snapshot), header))
+    let graph = SparseGraph::from_snapshot(snapshot);
+    graph.restore_temporal_state(state);
+    Ok((graph, header))
+}
+
+/// Width-agnostic load: decodes the snapshot at the bit width recorded in its
+/// header, regardless of the caller's const generic. Used by the CLI so
+/// `--load`/`--serve` can open a legacy 2048-bit model even when the binary's
+/// default width is 8192.
+pub fn load_hsg_raw(path: &Path) -> Result<(GraphSnapshotRaw, SnapshotHeader), PersistError> {
+    let mut file = File::open(path)?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    if buf.len() < 12 || &buf[0..4] != HSG_MAGIC {
+        return Err(PersistError::BadMagic);
+    }
+    let version = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+    if !supported_version(version) {
+        return Err(PersistError::BadVersion(version));
+    }
+    let header_len = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
+    if buf.len() < 12 + header_len {
+        return Err(PersistError::Decode("truncated header".into()));
+    }
+    let mut header = decode_header(&buf[12..12 + header_len], version)?;
+    let payload = &buf[12 + header_len..];
+    let (graph_payload, state) = split_state_trailer(payload);
+    let raw = match header.words {
+        16 => load_raw_words::<16>(graph_payload, version, state)?,
+        32 => load_raw_words::<32>(graph_payload, version, state)?,
+        64 => load_raw_words::<64>(graph_payload, version, state)?,
+        128 => load_raw_words::<128>(graph_payload, version, state)?,
+        w => return Err(PersistError::BadWidth { found: w as usize * 64, expected: 0 }),
+    };
+    if version != HSG_VERSION && header.epoch.is_none() {
+        header.epoch = Some(1);
+    }
+    Ok((raw, header))
+}
+
+/// Decode a payload at its native word count `W` into a width-agnostic snapshot.
+fn load_raw_words<const W: usize>(
+    payload: &[u8],
+    version: u32,
+    state: TemporalStateSnapshot,
+) -> Result<GraphSnapshotRaw, PersistError> {
+    let snapshot: GraphSnapshot<W> = if version == HSG_VERSION {
+        bincode::deserialize(payload).map_err(|e| PersistError::Decode(e.to_string()))?
+    } else {
+        let legacy: GraphSnapshotLegacy<W> =
+            bincode::deserialize(payload).map_err(|e| PersistError::Decode(e.to_string()))?;
+        legacy.upgrade()
+    };
+    Ok(GraphSnapshotRaw {
+        words: W,
+        seed: snapshot.seed,
+        clock: snapshot.clock,
+        next_id: snapshot.next_id,
+        epoch: snapshot.epoch,
+        nodes: snapshot
+            .nodes
+            .into_iter()
+            .map(|n| RawNode {
+                id: n.id,
+                words: n.vector.words.to_vec(),
+                token: n.token,
+                label: n.label,
+                depth: n.depth,
+                activation: n.activation,
+                last_touch: n.last_touch,
+            })
+            .collect(),
+        edges: snapshot
+            .edges
+            .into_iter()
+            .map(|e| RawEdge {
+                from: e.from,
+                to: e.to,
+                edge_type: e.edge_type,
+                horizon: e.horizon,
+                weight: e.weight,
+                schema: e.schema,
+                epoch: e.epoch,
+            })
+            .collect(),
+        temporal_state: state,
+    })
+}
+
+/// Encode the temporal-state trailer: `STATE_MAGIC` + u32 length + bincode.
+fn encode_state_trailer(state: &TemporalStateSnapshot) -> Vec<u8> {
+    let body = bincode::serialize(state).unwrap_or_default();
+    let mut out = Vec::with_capacity(8 + body.len());
+    out.extend_from_slice(STATE_MAGIC);
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+/// Split a trailing temporal-state section off a payload, returning
+/// `(payload_without_trailer, state)`. When there is no valid trailer (older
+/// files), the payload is returned unchanged and the state is empty.
+fn split_state_trailer(payload: &[u8]) -> (&[u8], TemporalStateSnapshot) {
+    // The trailer is at the very end: scan backwards for STATE_MAGIC where the
+    // recorded length exactly fills the remaining bytes.
+    if payload.len() >= 8 {
+        for pos in (0..=payload.len() - 8).rev() {
+            if &payload[pos..pos + 4] != STATE_MAGIC {
+                continue;
+            }
+            let len = u32::from_le_bytes(payload[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            if pos + 8 + len != payload.len() {
+                continue;
+            }
+            if let Ok(state) =
+                bincode::deserialize::<TemporalStateSnapshot>(&payload[pos + 8..])
+            {
+                return (&payload[..pos], state);
+            }
+        }
+    }
+    (payload, TemporalStateSnapshot::default())
+}
+
+/// A width-agnostic snapshot: every node vector is a raw `Vec<u64>` of length
+/// `words`. Lets the caller expand/convert to its own const-generic width.
+#[derive(Clone, Debug)]
+pub struct GraphSnapshotRaw {
+    pub words: usize,
+    pub seed: u64,
+    pub clock: u64,
+    pub next_id: crate::graph::NodeId,
+    pub epoch: u32,
+    pub nodes: Vec<RawNode>,
+    pub edges: Vec<RawEdge>,
+    /// Persisted temporal state registry (empty for files without a trailer).
+    pub temporal_state: TemporalStateSnapshot,
+}
+
+#[derive(Clone, Debug)]
+pub struct RawNode {
+    pub id: crate::graph::NodeId,
+    pub words: Vec<u64>,
+    pub token: Option<String>,
+    pub label: Option<String>,
+    pub depth: u8,
+    pub activation: u32,
+    pub last_touch: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct RawEdge {
+    pub from: crate::graph::NodeId,
+    pub to: crate::graph::NodeId,
+    pub edge_type: crate::graph::EdgeType,
+    pub horizon: crate::graph::Horizon,
+    pub weight: u32,
+    pub schema: crate::graph::SchemaMask,
+    pub epoch: u32,
+}
+
+impl GraphSnapshotRaw {
+    /// Convert to a `GraphSnapshot<WORDS>`, deterministically widening every
+    /// node vector when `words != WORDS` (a `WORDS / words` word repeat, which
+    /// preserves every Hamming ratio). Equal widths copy the words verbatim.
+    pub fn into_snapshot<const WORDS: usize>(self) -> GraphSnapshot<WORDS> {
+        let nodes = self
+            .nodes
+            .into_iter()
+            .map(|n| {
+                let mut vector = HyperVector::<WORDS>::zero();
+                if n.words.len() == WORDS {
+                    vector.words.copy_from_slice(&n.words);
+                } else if !n.words.is_empty() {
+                    for i in 0..WORDS {
+                        vector.words[i] = n.words[i % n.words.len()];
+                    }
+                }
+                NodeSnapshot {
+                    id: n.id,
+                    vector,
+                    token: n.token,
+                    label: n.label,
+                    depth: n.depth,
+                    activation: n.activation,
+                    last_touch: n.last_touch,
+                }
+            })
+            .collect();
+        let edges = self
+            .edges
+            .into_iter()
+            .map(|e| EdgeSnapshot {
+                from: e.from,
+                to: e.to,
+                edge_type: e.edge_type,
+                horizon: e.horizon,
+                weight: e.weight,
+                schema: e.schema,
+                epoch: e.epoch,
+            })
+            .collect();
+        GraphSnapshot {
+            seed: self.seed,
+            clock: self.clock,
+            next_id: self.next_id,
+            nodes,
+            edges,
+            epoch: self.epoch.max(1),
+        }
+    }
 }
 
 /// Decode a header payload for a known version, upgrading legacy headers.

@@ -111,7 +111,8 @@ pub fn infer_schema(token: &str) -> SchemaMask {
             SchemaMask::CAUSAL
         }
         "is" | "are" | "was" | "were" | "be" | "been" | "kind" | "type" | "part"
-        | "member" | "before" | "after" | "older" | "bigger" | "smaller" | "contains" => {
+        | "member" | "before" | "after" | "older" | "bigger" | "smaller" | "contains"
+        | "becomes" | "became" | "become" | "seems" | "looks" | "feels" => {
             SchemaMask::TRANSITIVE
         }
         "near" | "next" | "similar" | "equal" | "same" | "married" | "sibling" | "siblings" => {
@@ -119,6 +120,89 @@ pub fn infer_schema(token: &str) -> SchemaMask {
         }
         _ => SchemaMask::NONE,
     }
+}
+
+/// How an exclusive-state verb changes the current value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StateEffect {
+    /// Assert a new value (supersedes the previous one).
+    Set,
+    /// Remove the value (sold / lost / gave / left / negated).
+    Clear,
+}
+
+/// Classify a state verb into `(kind, effect)`: kind 1 = ownership, 2 = location,
+/// 3 = status; `None` when the word is not a state verb.
+///
+/// Copulas (`is`, `was`, ...) are deliberately excluded: a sentence like
+/// "Alice is tall" is not an exclusive state update, and treating it as one
+/// would supersede unrelated facts. Status superseding is driven only by
+/// explicit change verbs.
+pub fn state_effect(token: &str) -> Option<(u8, StateEffect)> {
+    match token.to_ascii_lowercase().as_str() {
+        // Ownership: assertion.
+        "owns" | "own" | "owned" | "has" | "have" | "had" | "possess" | "possesses"
+        | "bought" | "buy" | "buys" | "took" | "take" | "takes" | "stole" | "stolen" => {
+            Some((1, StateEffect::Set))
+        }
+        // Ownership: removal.
+        "sold" | "sell" | "sells" | "lost" | "lose" | "loses" | "gave" | "give" | "gives" => {
+            Some((1, StateEffect::Clear))
+        }
+        // Location: assertion.
+        "located" | "resides" | "reside" | "inside" | "outside" | "moved" | "move" | "moves"
+        | "lives" | "live" | "lived" | "stays" | "stay" | "stayed" | "arrived" | "arrive"
+        | "arrives" | "relocated" | "relocate" | "relocates" | "went" | "goes" | "go" => {
+            Some((2, StateEffect::Set))
+        }
+        // Location: removal.
+        "left" | "leave" | "leaves" => Some((2, StateEffect::Clear)),
+        // Status: explicit change verbs.
+        "becomes" | "became" | "become" => Some((3, StateEffect::Set)),
+        _ => None,
+    }
+}
+
+/// Canonical relation family for question answering and comparison:
+/// `"owns"`, `"sold"`, `"located"`, `"left"`, `"is"`, or `None`.
+pub fn relation_family(rel: &str) -> Option<&'static str> {
+    match rel.to_ascii_lowercase().as_str() {
+        "owns" | "own" | "owned" | "has" | "have" | "had" | "possess" | "possesses" | "bought"
+        | "buy" | "buys" | "took" | "take" | "takes" | "stole" | "stolen" => Some("owns"),
+        "sold" | "sell" | "sells" | "lost" | "lose" | "loses" | "gave" | "give" | "gives" => {
+            Some("sold")
+        }
+        "located" | "resides" | "reside" | "inside" | "outside" | "moved" | "move" | "moves"
+        | "lives" | "live" | "lived" | "stays" | "stay" | "stayed" | "arrived" | "arrive"
+        | "arrives" | "relocated" | "relocate" | "relocates" | "went" | "goes" | "go" => {
+            Some("located")
+        }
+        "left" | "leave" | "leaves" => Some("left"),
+        "is" | "are" | "was" | "were" => Some("is"),
+        _ => None,
+    }
+}
+
+/// Human-readable label for a relation family, used when rendering a verified
+/// fact in an answer.
+pub fn family_label(family: &str) -> &'static str {
+    match family {
+        "owns" => "owns",
+        "sold" => "sold",
+        "located" => "is located at",
+        "left" => "left",
+        "is" => "is",
+        _ => "",
+    }
+}
+
+/// True for a negation marker; a negated relation supersedes the positive one.
+pub fn is_negation(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "not" | "no" | "never" | "none" | "nothing" | "cannot" | "can't" | "didn't" | "doesn't"
+            | "don't" | "isn't" | "aren't" | "wasn't" | "weren't" | "won't" | "wouldn't"
+    )
 }
 
 pub struct Node<const WORDS: usize> {
@@ -177,6 +261,14 @@ pub struct SparseGraph<const WORDS: usize> {
     /// Condition scope key (`cond[if:...]`) -> its anchor node id. Kept out of
     /// the context-node LSH so a scope never collides with a sentence context.
     scope_nodes: DashMap<String, NodeId>,
+    /// Current exclusive-state value: `(subject, state kind)` -> `(object,
+    /// relation word)`. State kind is 1 = ownership, 2 = location, 3 = status.
+    /// Updated by `record_state` when an exclusive relation is asserted.
+    state_current: DashMap<(NodeId, u8), (NodeId, String)>,
+    /// Superseded exclusive-state facts: `(subject, object, kind)` -> epoch at
+    /// which the fact stopped being current. Historical facts stay in the graph
+    /// but are excluded from current-state reads.
+    superseded_states: DashMap<(NodeId, NodeId, u8), u32>,
     pub seed: u64,
 }
 
@@ -211,6 +303,8 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
             epoch: AtomicU32::new(1),
             hypotheses: DashMap::new(),
             scope_nodes: DashMap::new(),
+            state_current: DashMap::new(),
+            superseded_states: DashMap::new(),
             seed,
         }
     }
@@ -262,6 +356,162 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
             }
         }
         epoch
+    }
+
+    /// State kind of an exclusive relation word: 1 = ownership, 2 = location,
+    /// 3 = status, 0 = not a state relation.
+    pub fn state_kind_of(rel: &str) -> u8 {
+        state_effect(rel).map(|(k, _)| k).unwrap_or(0)
+    }
+
+    /// Record that `subject` now has the exclusive-state value `object` of kind
+    /// `kind` (1 ownership, 2 location, 3 status) under `relation` (e.g. `owns`).
+    ///
+    /// If the previous current value was a *different* object, it is marked
+    /// superseded (`superseded_states`) at the current epoch, so the stale fact
+    /// drops out of current-state reads and multi-hop traversal. If the value
+    /// is re-asserted (e.g. "Alice bought back the car"), the superseded mark
+    /// is cleared. Returns the superseded object, if any.
+    pub fn record_state(
+        &self,
+        subject: NodeId,
+        kind: u8,
+        relation: &str,
+        object: NodeId,
+    ) -> Option<NodeId> {
+        if kind == 0 {
+            return None;
+        }
+        let key = (subject, kind);
+        let mut prev: Option<NodeId> = None;
+        match self.state_current.entry(key) {
+            Entry::Occupied(mut e) => {
+                let (prev_obj, _) = *e.get();
+                if prev_obj != object {
+                    prev = Some(prev_obj);
+                    e.insert((object, relation.to_string()));
+                } else {
+                    // Re-asserted: the value is current again.
+                    self.superseded_states.remove(&(subject, object, kind));
+                }
+            }
+            Entry::Vacant(e) => {
+                e.insert((object, relation.to_string()));
+            }
+        }
+        if let Some(prev_obj) = prev {
+            self.superseded_states
+                .insert((subject, prev_obj, kind), self.epoch());
+            // Advance the epoch so the new state is strictly newer than the
+            // superseded one.
+            self.tick_epoch();
+        }
+        prev
+    }
+
+    /// Clear the current exclusive state of `kind` for `subject` (removal verb
+    /// or negation). The current value is marked superseded at the current
+    /// epoch and removed from `state_current`. Returns the cleared object.
+    pub fn clear_state(&self, subject: NodeId, kind: u8, relation: &str) -> Option<NodeId> {
+        if kind == 0 {
+            return None;
+        }
+        let key = (subject, kind);
+        if let Some((obj, _)) = self.state_current.get(&key).map(|e| e.value().clone()) {
+            let _ = relation;
+            self.state_current.remove(&key);
+            self.superseded_states.insert((subject, obj, kind), self.epoch());
+            self.tick_epoch();
+            return Some(obj);
+        }
+        None
+    }
+
+    /// True when the exclusive-state fact `(subject, object)` of `kind` has
+    /// been superseded by a newer state.
+    pub fn state_is_superseded(&self, subject: NodeId, object: NodeId, kind: u8) -> bool {
+        self.superseded_states
+            .contains_key(&(subject, object, kind))
+    }
+
+    /// Current exclusive-state value `(object, relation)` for `(subject, kind)`.
+    pub fn current_state(&self, subject: NodeId, kind: u8) -> Option<(NodeId, String)> {
+        self.state_current
+            .get(&(subject, kind))
+            .map(|e| e.value().clone())
+    }
+
+    /// True when `(subject, object, relation)` is still the current value of its
+    /// exclusive-state kind (never superseded). Non-state relations are always
+    /// current.
+    pub fn state_fact_is_current(&self, subject: NodeId, object: NodeId, relation: &str) -> bool {
+        let kind = Self::state_kind_of(relation);
+        if kind == 0 {
+            return true;
+        }
+        !self.state_is_superseded(subject, object, kind)
+    }
+
+    /// Every superseded state fact as `(subject, object, kind, epoch)`, for
+    /// inspection and tests.
+    pub fn superseded_state_list(&self) -> Vec<(NodeId, NodeId, u8, u32)> {
+        self.superseded_states
+            .iter()
+            .map(|e| {
+                let (s, o, k) = *e.key();
+                (s, o, k, *e.value())
+            })
+            .collect()
+    }
+
+    /// Every current exclusive-state entry: `(((subject, kind), object, relation))`.
+    pub fn state_current_entries(&self) -> Vec<((NodeId, u8), (NodeId, String))> {
+        self.state_current
+            .iter()
+            .map(|e| (*e.key(), e.value().clone()))
+            .collect()
+    }
+
+    /// Snapshot of the temporal state registry for persistence (sorted, so the
+    /// encoded bytes are deterministic).
+    pub fn temporal_state_snapshot(&self) -> TemporalStateSnapshot {
+        let mut current: Vec<StateEntry> = self
+            .state_current
+            .iter()
+            .map(|e| StateEntry {
+                subject: e.key().0,
+                kind: e.key().1,
+                object: e.value().0,
+                relation: e.value().1.clone(),
+            })
+            .collect();
+        current.sort_by_key(|e| (e.subject, e.kind));
+        let mut superseded: Vec<SupersededEntry> = self
+            .superseded_states
+            .iter()
+            .map(|e| SupersededEntry {
+                subject: e.key().0,
+                object: e.key().1,
+                kind: e.key().2,
+                epoch: *e.value(),
+            })
+            .collect();
+        superseded.sort_by_key(|e| (e.subject, e.object, e.kind));
+        TemporalStateSnapshot { current, superseded }
+    }
+
+    /// Restore the temporal state registry from a persisted snapshot. Replaces
+    /// any in-memory state (a freshly loaded graph starts empty).
+    pub fn restore_temporal_state(&self, state: TemporalStateSnapshot) {
+        self.state_current.clear();
+        self.superseded_states.clear();
+        for e in state.current {
+            self.state_current.insert((e.subject, e.kind), (e.object, e.relation));
+        }
+        for e in state.superseded {
+            self.superseded_states
+                .insert((e.subject, e.object, e.kind), e.epoch);
+        }
     }
 
     /// Write an edge with an explicit epoch (used when replaying/superseding
@@ -916,8 +1166,123 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
     }
 
     /// Single-pass Hebbian training over a token stream (whitespace excluded).
+    /// Train on a whole token stream (single pass) and then run the temporal
+    /// state pass: every document advances the epoch, and exclusive state
+    /// relations (ownership / location / status) update or supersede the
+    /// previous value so outdated facts are excluded from current-state reads.
     pub fn train_tokens(&self, tokens: &[String]) {
+        self.tick_epoch();
         self.train_chunk(tokens, &[], &[]);
+        self.record_states_from_tokens(tokens);
+    }
+
+    /// Scan sentences for exclusive state relations (`subject <state-verb>
+    /// [determiner] object`) and record the current value, superseding any
+    /// previous different value. State-change verbs (`sold`, `bought`, `lost`,
+    /// `moved`, ...) and negated relations (`does not own`) supersede the
+    /// subject's previous state of the same kind (ownership / location).
+    ///
+    /// Deterministic; only touches node ids already created by training.
+    pub fn record_states_from_tokens(&self, tokens: &[String]) {
+        // Split into sentences.
+        let mut sentences: Vec<Vec<String>> = Vec::new();
+        let mut cur: Vec<String> = Vec::new();
+        for tok in tokens {
+            cur.push(tok.clone());
+            if ends_sentence(tok) {
+                sentences.push(std::mem::take(&mut cur));
+            }
+        }
+        if !cur.is_empty() {
+            sentences.push(cur);
+        }
+        for sentence in sentences {
+            self.record_states_in_sentence(&sentence);
+        }
+    }
+
+    fn record_states_in_sentence(&self, sentence: &[String]) {
+        let n = sentence.len();
+        // The sentence's leading content word is its subject; inherited across
+        // conjunctions ("Alice sold her car and bought a boat").
+        let Some(subject_tok) = sentence
+            .iter()
+            .find(|t| crate::subword::is_content_token(t) && !is_negation(t) && !ends_sentence(t))
+        else {
+            return;
+        };
+        let Some(subject_id) = self.token_map.get(subject_tok.as_str()).map(|v| *v.value()) else {
+            return;
+        };
+        for i in 0..n {
+            let negated_clause = is_negation(&sentence[i]);
+            let Some((kind, effect)) = state_effect(&sentence[i]) else {
+                continue;
+            };
+            // Object: last content word in the clause after the relation, up to
+            // the sentence end or a clause conjunction ("and"/"but") or the next
+            // state verb. This picks the noun head (`car`, not `red`).
+            let mut obj_tok: Option<&String> = None;
+            for t in &sentence[i + 1..] {
+                if ends_sentence(t)
+                    || t.eq_ignore_ascii_case("and")
+                    || t.eq_ignore_ascii_case("but")
+                {
+                    break;
+                }
+                if state_effect(t).is_some() {
+                    break;
+                }
+                if crate::subword::is_content_token(t) && !is_negation(t) {
+                    obj_tok = Some(t);
+                }
+            }
+            let relation = &sentence[i];
+            match effect {
+                StateEffect::Set if !negated_clause => {
+                    let Some(obj_tok) = obj_tok else { continue };
+                    let Some(obj_id) = self.token_map.get(obj_tok.as_str()).map(|v| *v.value())
+                    else {
+                        continue;
+                    };
+                    self.record_state(subject_id, kind, relation, obj_id);
+                }
+                StateEffect::Clear => {
+                    // A removal verb clears the current value (or, when the
+                    // sentence names an object, only that object).
+                    if let Some(obj_tok) = obj_tok {
+                        if let Some(obj_id) =
+                            self.token_map.get(obj_tok.as_str()).map(|v| *v.value())
+                        {
+                            if let Some((cur, _)) = self.current_state(subject_id, kind) {
+                                if cur == obj_id {
+                                    self.clear_state(subject_id, kind, relation);
+                                }
+                            }
+                        }
+                    } else {
+                        self.clear_state(subject_id, kind, relation);
+                    }
+                }
+                StateEffect::Set => {
+                    // Negated assertion (`does not own ...`): the stated value
+                    // is not held; clear the current value when it matches.
+                    if let Some(obj_tok) = obj_tok {
+                        if let Some(obj_id) =
+                            self.token_map.get(obj_tok.as_str()).map(|v| *v.value())
+                        {
+                            if let Some((cur, _)) = self.current_state(subject_id, kind) {
+                                if cur == obj_id {
+                                    self.clear_state(subject_id, kind, relation);
+                                }
+                            }
+                        }
+                    } else {
+                        self.clear_state(subject_id, kind, relation);
+                    }
+                }
+            }
+        }
     }
 
     /// Train a contiguous token chunk. `prior_context` carries the preceding
@@ -1295,6 +1660,31 @@ pub struct EdgeSnapshot {
 
 fn default_epoch() -> u32 {
     1
+}
+
+/// Persisted temporal state registry (current exclusive states + superseded
+/// history). Encoded as a trailer after the v3 graph payload; readers that
+/// predate it ignore the trailing bytes.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TemporalStateSnapshot {
+    pub current: Vec<StateEntry>,
+    pub superseded: Vec<SupersededEntry>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StateEntry {
+    pub subject: NodeId,
+    pub kind: u8,
+    pub object: NodeId,
+    pub relation: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SupersededEntry {
+    pub subject: NodeId,
+    pub object: NodeId,
+    pub kind: u8,
+    pub epoch: u32,
 }
 
 /// Full graph snapshot for binary `.hsg` persistence.

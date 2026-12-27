@@ -74,6 +74,20 @@ pub fn confidence_permille<const WORDS: usize>(distance: u32) -> u32 {
     ((baseline - distance) * 1000) / baseline
 }
 
+/// Minimum confidence (permille) for an analogical match to be reported.
+///
+/// A bare `distance < BITS/2` cutoff accepts anything better than random, which
+/// lets a random probe pass with confidence near zero (e.g. 47‰). Requiring
+/// 150‰ means the probe must be at least ~15% closer than the random baseline
+/// (`distance <= 0.4 * BITS`) before the transfer is believed.
+pub const MIN_ANALOGY_CONFIDENCE_PERMILLE: u32 = 150;
+
+/// True when a Hamming `distance` is significant enough for an analogy answer
+/// (confidence at or above [`MIN_ANALOGY_CONFIDENCE_PERMILLE`]).
+pub fn analogy_is_significant<const WORDS: usize>(distance: u32) -> bool {
+    confidence_permille::<WORDS>(distance) >= MIN_ANALOGY_CONFIDENCE_PERMILLE
+}
+
 #[derive(Clone, Debug)]
 pub struct AnalogyResult<const WORDS: usize> {
     pub answer: Option<String>,
@@ -117,7 +131,7 @@ pub fn solve_analogy<const WORDS: usize>(
     let probe = va.xor(&vb).xor(&vc);
     let best = graph.nearest_tokens(&probe, 1, u32::MAX).into_iter().next();
     match best {
-        Some((id, dist)) => {
+        Some((id, dist)) if analogy_is_significant::<WORDS>(dist) => {
             let answer = graph
                 .nodes
                 .get(&id)
@@ -129,6 +143,14 @@ pub fn solve_analogy<const WORDS: usize>(
                 probe,
             }
         }
+        // Below the calibrated cutoff: decline the analogy rather than offer a
+        // nearest token that is indistinguishable from random noise.
+        Some((_, dist)) => AnalogyResult {
+            answer: None,
+            distance: dist,
+            confidence_permille: confidence_permille::<WORDS>(dist),
+            probe,
+        },
         None => AnalogyResult {
             answer: None,
             distance: u32::MAX,
@@ -209,6 +231,13 @@ fn is_function_word(tok: &str) -> bool {
             | "then" | "than" | "so" | "very" | "also" | "just" | "only" | "all" | "some" | "any"
             | "each" | "every" | "both" | "more" | "most" | "other" | "such" | "own" | "same"
     )
+}
+
+/// True for a content word: not a function word and not a sentence terminator.
+/// Used to pick the subject/object head of a triple and to reject determiners
+/// and auxiliaries from role slots.
+pub fn is_content_word(tok: &str) -> bool {
+    !is_function_word(tok) && !crate::graph::ends_sentence(tok)
 }
 
 /// True for any relation word: a word with a typed schema, or a generic
@@ -675,13 +704,38 @@ impl<const WORDS: usize> AnalogyIndex<WORDS> {
             }
         }
         let (idx, src_dist) = best?;
-        // Reject a basis that is not recognisably similar to the query.
-        if src_dist >= HyperVector::<WORDS>::BITS as u32 / 2 {
+        // Reject a basis that is not recognisably similar to the query: a bare
+        // `src_dist < BITS/2` cutoff admits random matches (confidence near
+        // zero). Require the calibrated significance threshold instead.
+        if !analogy_is_significant::<WORDS>(src_dist) {
             return None;
         }
         let (src, tgt, t) = &self.transforms[idx];
+        // The stored transformation must be backed by a verified Observed
+        // triple in the graph: an unobserved (Synthetic/Hypothesis) or
+        // superseded-state source is not a reliable basis for transfer.
+        let basis_triple = extract_triples(graph, 512)
+            .into_iter()
+            .find(|tr| tr.subject == *src && tr.object == *tgt);
+        let Some(basis_triple) = basis_triple else {
+            return None;
+        };
+        if let (Some(s_id), Some(o_id)) = (
+            graph.token_map.get(src.as_str()).map(|v| *v.value()),
+            graph.token_map.get(tgt.as_str()).map(|v| *v.value()),
+        ) {
+            if !graph.state_fact_is_current(s_id, o_id, &basis_triple.relation) {
+                return None;
+            }
+        }
         let probe = va.xor(t);
         let (id, dist) = graph.nearest_tokens(&probe, 1, u32::MAX).into_iter().next()?;
+        // The transferred answer must itself be above the calibrated cutoff:
+        // a nearest-token scan always returns *some* token, so gate on
+        // significance rather than accepting the argmin unconditionally.
+        if !analogy_is_significant::<WORDS>(dist) {
+            return None;
+        }
         let answer = graph.nodes.get(&id).and_then(|n| n.token.clone())?;
         // Do not echo the query or the basis source back as the answer.
         if answer == a || answer == *src {

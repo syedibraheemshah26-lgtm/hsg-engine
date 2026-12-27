@@ -15,9 +15,9 @@ use hsg_engine::analogy::{
     extract_triples, AnalogyIndex, AnalogyProvenance,
 };
 use hsg_engine::discourse::{extract_discourse, frame_for_sentence, generate, SlotRole};
-use hsg_engine::graph::{SchemaMask, SparseGraph};
+use hsg_engine::graph::SchemaMask;
 use hsg_engine::hypervector::{BitWidth, HyperVector};
-use hsg_engine::ingest::{ingest_text, IngestConfig};
+
 use hsg_engine::persist::{
     load_hsg, read_header, save_hsg, HSG_MAGIC, HSG_VERSION,
 };
@@ -335,4 +335,114 @@ fn m9_t15_triples_still_recover_from_graph() {
         triples.iter().any(|t| t.subject == "Alice" && t.object == "car"),
         "expected Alice owns car, got {triples:?}"
     );
+}
+
+// --- Module 16: temporal superseding + adversarial Q&A --------------------
+
+#[test]
+fn m9_t16_temporal_sold_supersedes_current_state() {
+    use hsg_engine::reason::ThinkConfig;
+    let e = train("Alice owns a red car. Alice sold her car. Alice bought a boat.");
+    let cfg = ThinkConfig::default();
+
+    // The sold car must not be reported as Alice's current possession.
+    let (a, _) = e.think("What does Alice own?", &cfg);
+    assert_eq!(a, "boat", "current ownership should be boat, got {a:?}");
+    let (a, _) = e.think("Does Alice own a boat?", &cfg);
+    assert!(a.starts_with("yes"), "boat should verify: {a:?}");
+
+    // A false premise is refused and the stored fact is stated.
+    let (a, _) = e.think("Does Alice own a car?", &cfg);
+    assert!(a.starts_with("no"), "car was sold; must refuse premise: {a:?}");
+    assert!(a.contains("boat"), "refusal should state current fact: {a:?}");
+    assert!(!a.contains("car") || a.starts_with("no"),
+        "must not assert the superseded car as current: {a:?}");
+}
+
+#[test]
+fn m9_t17_false_premise_without_state_is_refused_on_verification() {
+    use hsg_engine::reason::ThinkConfig;
+    let e = train("Alice owns a red car. Bob owns a blue bike.");
+    let cfg = ThinkConfig::default();
+    let (a, _) = e.think("Does Alice own a bike?", &cfg);
+    assert!(a.starts_with("no"), "Alice does not own a bike: {a:?}");
+}
+
+#[test]
+fn m9_t18_car_vs_truck_does_not_confuse_objects() {
+    use hsg_engine::reason::ThinkConfig;
+    let e = train("Alice owns a red car. Dave owns a yellow truck.");
+    let cfg = ThinkConfig::default();
+    let (a, _) = e.think("What does Alice own?", &cfg);
+    assert_eq!(a, "car", "Alice owns the car, not the truck: {a:?}");
+    let (a, _) = e.think("What does Dave own?", &cfg);
+    assert_eq!(a, "truck", "Dave owns the truck: {a:?}");
+    let (a, _) = e.think("Does Alice own a truck?", &cfg);
+    assert!(a.starts_with("no"), "Alice must not be credited the truck: {a:?}");
+}
+
+#[test]
+fn m9_t19_state_question_never_emits_superseded_continuation() {
+    use hsg_engine::reason::ThinkConfig;
+    let e = train("Alice owns a red car. Alice sold her car. Alice bought a boat.");
+    let cfg = ThinkConfig::default();
+    let (a, _) = e.think("Alice owns a", &cfg);
+    assert!(!a.contains("car"), "continuation must not repeat sold car: {a:?}");
+}
+
+#[test]
+fn m9_t21_temporal_state_survives_save_and_reload() {
+    use hsg_engine::reason::ThinkConfig;
+    let e = train("Alice owns a red car. Alice sold her car. Alice bought a boat.");
+    let dir = tmp_dir("state-persist");
+    let path = dir.join("state.hsg");
+    save_hsg(&e.graph, &path, "state").unwrap();
+    let (loaded, _) = load_hsg::<32>(&path).unwrap();
+    let engine = Engine { graph: loaded };
+    let cfg = ThinkConfig::default();
+    let (a, _) = engine.think("What does Alice own?", &cfg);
+    assert_eq!(a, "boat", "current ownership must survive reload: {a:?}");
+    let (a, _) = engine.think("Does Alice own a boat?", &cfg);
+    assert!(a.starts_with("yes"), "reloaded model must verify the boat: {a:?}");
+    let (a, _) = engine.think("Does Alice own a car?", &cfg);
+    assert!(a.starts_with("no"), "sold car must stay superseded after reload: {a:?}");
+}
+
+#[test]
+fn m9_t22_legacy_file_without_state_trailer_still_loads() {
+    // A file written before the state trailer existed has no HSGS section; the
+    // loader must accept it (empty state) rather than reject the payload.
+    let e = train("Alice owns a red car.");
+    let dir = tmp_dir("legacy-no-trailer");
+    let path = dir.join("legacy.hsg");
+    save_hsg(&e.graph, &path, "legacy").unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    let magic_pos = bytes
+        .windows(4)
+        .rposition(|w| w == b"HSGS")
+        .expect("new file should carry a state trailer");
+    bytes.truncate(magic_pos);
+    std::fs::write(&path, &bytes).unwrap();
+    let (loaded, _) = load_hsg::<32>(&path).unwrap();
+    assert_eq!(loaded.node_count(), e.graph.node_count());
+    assert_eq!(loaded.edge_count(), e.graph.edge_count());
+}
+
+#[test]
+fn m9_t20_calibrated_analogy_rejects_random_query() {
+    use hsg_engine::analogy::{analogy_is_significant, AnalogyIndex};
+    let e = train("Alice owns a red car. Bob owns a blue bike.");
+    let mut idx = AnalogyIndex::<32>::new(64);
+    idx.insert("Alice", "car");
+    // A real basis resolves.
+    let r = idx.predict(&e.graph, "Alice").expect("should predict");
+    assert_eq!(r.answer, "car");
+    assert!(r.confidence_permille >= 150);
+    // A random, unrelated query is refused instead of returning a noisy token.
+    assert!(idx.predict(&e.graph, "zebra").is_none());
+    // Significance helper is consistent with the documented cutoff.
+    let bits = HyperVector::<32>::BITS as u32;
+    assert!(analogy_is_significant::<32>(0));
+    assert!(!analogy_is_significant::<32>(bits / 2));
+    assert!(!analogy_is_significant::<32>(bits));
 }

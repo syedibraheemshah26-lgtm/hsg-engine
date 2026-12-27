@@ -12,9 +12,16 @@
 //!     and the payloads are bound separately (`frame XOR payload` in HDC terms),
 //!     a wrong word never corrupts the sentence shape and vice versa.
 //!
+//! Generation is **triple-coupled**: a `DiscoursePlan` is always bound to the
+//! verified triple whose sentence it came from (`source_triple`), and every
+//! slot (determiner, modifier, object, punctuation) is taken from that same
+//! sentence. Role slots are never filled independently from global pooled
+//! lists, so a determiner or an adjective from one fact cannot leak into
+//! another fact's sentence.
+//!
 //! All integer/bitwise; no floats.
 
-use crate::analogy::{extract_triples, Triple};
+use crate::analogy::{extract_triples, is_content_word, is_relation_word, Triple};
 use crate::graph::SparseGraph;
 use crate::tokenizer::Tokenizer;
 
@@ -77,6 +84,8 @@ pub struct DiscoursePlan {
     pub frame: SyntaxFrame,
     /// One token per frame position (same length as `frame.roles`).
     pub tokens: Vec<String>,
+    /// The verified triple this sentence realises. Always `Some` for plans
+    /// produced by `fill_frame`/`generate` (triple-coupled generation).
     pub source_triple: Option<Triple>,
 }
 
@@ -87,6 +96,32 @@ impl DiscoursePlan {
     }
 }
 
+/// A sentence observed in the graph that realises a verified triple, together
+/// with the exact tokens that filled each slot. This is the unit generation
+/// draws from: subject, relation, modifiers, object and punctuation are kept
+/// together so a plan is always internally consistent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TripleTemplate {
+    pub triple: Triple,
+    pub frame: SyntaxFrame,
+    /// Tokens of the sentence, aligned position-for-position with `frame.roles`.
+    pub slots: Vec<String>,
+    pub count: u32,
+}
+
+impl TripleTemplate {
+    /// Deterministic key for deduplication and stable ordering.
+    pub fn key(&self) -> String {
+        format!(
+            "{}|{}|{}|{}",
+            self.triple.subject,
+            self.triple.relation,
+            self.triple.object,
+            self.frame.key()
+        )
+    }
+}
+
 fn is_determiner(tok: &str) -> bool {
     matches!(
         tok.to_ascii_lowercase().as_str(),
@@ -94,43 +129,87 @@ fn is_determiner(tok: &str) -> bool {
     )
 }
 
-fn is_adjective_hint(tok: &str) -> bool {
-    // Without a POS tagger, an adjective is a content word that follows a
-    // determiner and precedes a noun. The caller checks the position; this is
-    // only a stopword filter.
-    !is_determiner(tok) && !crate::subword::is_pronoun(tok)
-}
-
 /// Classify the tokens of one sentence into a `SyntaxFrame`.
+///
+/// Role rules (deterministic, no POS tagger):
+///   * sentence terminators -> `Punctuation`;
+///   * the relation word -> `Relation`;
+///   * determiners (`a`, `the`, ...) -> `Determiner` **wherever they appear**,
+///     so a determiner can never be mistaken for a `Subject`;
+///   * before the relation: the first content word is the `Subject`; any other
+///     content word is a modifier (`Adjective`);
+///   * after the relation: the last content word is the `Object`; content
+///     words before it are modifiers (`Adjective`) — so a noun can never be
+///     classified as an `Adjective`;
+///   * function words and pronouns -> `Other`.
+///
+/// If no relation is present the sentence has no subject/object structure and
+/// every content word is left as `Other`.
 pub fn frame_for_sentence(tokens: &[String], relation: Option<&str>) -> SyntaxFrame {
-    let mut roles = Vec::with_capacity(tokens.len());
-    let mut seen_relation = false;
+    let n = tokens.len();
+    let mut roles = vec![SlotRole::Other; n];
+    for (i, tok) in tokens.iter().enumerate() {
+        if crate::graph::ends_sentence(tok) {
+            roles[i] = SlotRole::Punctuation;
+        }
+    }
+    // Locate the relation: the explicit one if supplied, otherwise the first
+    // relation word in the sentence.
+    let rel_idx = relation
+        .and_then(|r| tokens.iter().position(|t| t.eq_ignore_ascii_case(r)))
+        .or_else(|| {
+            tokens
+                .iter()
+                .position(|t| !crate::graph::ends_sentence(t) && is_relation_word(t))
+        });
+    let Some(rel_idx) = rel_idx else {
+        // No relation -> no subject/object structure.
+        return SyntaxFrame { roles, count: 1 };
+    };
+    // Last content word after the relation (the object head).
     let last_content = tokens
         .iter()
-        .rposition(|t| !crate::graph::ends_sentence(t))
-        .unwrap_or(0);
+        .enumerate()
+        .rev()
+        .find(|(i, t)| {
+            *i != rel_idx
+                && roles[*i] != SlotRole::Punctuation
+                && !is_determiner(t)
+                && is_content_word(t)
+        })
+        .map(|(i, _)| i);
+
+    let mut seen_relation = false;
+    let mut subject_assigned = false;
     for (i, tok) in tokens.iter().enumerate() {
-        let role = if crate::graph::ends_sentence(tok) {
-            SlotRole::Punctuation
-        } else if relation.map_or(false, |r| r.eq_ignore_ascii_case(tok)) {
+        if roles[i] == SlotRole::Punctuation {
+            continue;
+        }
+        if i == rel_idx {
+            roles[i] = SlotRole::Relation;
             seen_relation = true;
-            SlotRole::Relation
-        } else if i == 0 {
-            SlotRole::Subject
-        } else if is_determiner(tok) {
-            SlotRole::Determiner
-        } else if seen_relation && i < last_content {
-            // After the relation, a content word that is not the final content
-            // word is a modifier (adjective) of the object.
-            SlotRole::Adjective
-        } else if seen_relation {
-            SlotRole::Object
-        } else if is_adjective_hint(tok) {
-            SlotRole::Adjective
+            continue;
+        }
+        if is_determiner(tok) {
+            roles[i] = SlotRole::Determiner;
+            continue;
+        }
+        if !is_content_word(tok) {
+            roles[i] = SlotRole::Other;
+            continue;
+        }
+        if !seen_relation {
+            if !subject_assigned {
+                roles[i] = SlotRole::Subject;
+                subject_assigned = true;
+            } else {
+                roles[i] = SlotRole::Adjective;
+            }
+        } else if Some(i) == last_content {
+            roles[i] = SlotRole::Object;
         } else {
-            SlotRole::Other
-        };
-        roles.push(role);
+            roles[i] = SlotRole::Adjective;
+        }
     }
     SyntaxFrame { roles, count: 1 }
 }
@@ -151,14 +230,32 @@ fn split_sentences(tokens: &[String]) -> Vec<Vec<String>> {
     out
 }
 
-/// The discourse model: observed syntax frames and the tokens that filled each
-/// role, so a frame can be re-filled with new concepts.
+/// True when `sentence` contains the triple's subject, relation and object in
+/// that order (case-insensitive). This is the gate that ties a sentence to a
+/// verified triple: fragments that do not realise a triple are discarded.
+fn sentence_realises(sentence: &[String], t: &Triple) -> bool {
+    let pos = |needle: &str| {
+        sentence
+            .iter()
+            .position(|tok| tok.eq_ignore_ascii_case(needle))
+    };
+    let (Some(s), Some(r), Some(o)) = (pos(&t.subject), pos(&t.relation), pos(&t.object)) else {
+        return false;
+    };
+    s < r && r < o
+}
+
+/// The discourse model: observed syntax frames, per-triple sentence templates
+/// and the verified triples themselves.
 #[derive(Clone, Debug, Default)]
 pub struct DiscourseModel {
     pub frames: Vec<SyntaxFrame>,
-    /// role -> tokens observed in that role (deterministic insertion order).
+    /// role -> tokens observed in that role, for inspection only (generation
+    /// uses `templates`, never these global pools).
     pub role_tokens: Vec<(SlotRole, Vec<String>)>,
     pub triples: Vec<Triple>,
+    /// Sentences that realise a verified triple, slot-aligned.
+    pub templates: Vec<TripleTemplate>,
 }
 
 impl DiscourseModel {
@@ -192,6 +289,18 @@ impl DiscourseModel {
         self.frames
             .iter()
             .max_by(|a, b| a.count.cmp(&b.count).then(b.key().cmp(&a.key())))
+    }
+
+    /// Templates matching a frame skeleton, in deterministic order.
+    pub fn templates_for_frame(&self, frame: &SyntaxFrame) -> Vec<&TripleTemplate> {
+        let key = frame.key();
+        let mut out: Vec<&TripleTemplate> = self
+            .templates
+            .iter()
+            .filter(|t| t.frame.key() == key)
+            .collect();
+        out.sort_by(|a, b| a.key().cmp(&b.key()));
+        out
     }
 }
 
@@ -238,16 +347,18 @@ pub fn extract_discourse<const WORDS: usize>(
         all_sentences.extend(split_sentences(&s));
     }
     for sentence in all_sentences {
-        let rel = triples
+        // Only sentences that realise a verified triple are kept: this is what
+        // prevents fragments, prefixes and cross-sentence windows from
+        // polluting the frame/role model.
+        let Some(triple) = triples
             .iter()
-            .find(|t| {
-                sentence
-                    .iter()
-                    .any(|tok| tok.eq_ignore_ascii_case(&t.relation))
-            })
-            .map(|t| t.relation.as_str());
-        let frame = frame_for_sentence(&sentence, rel);
-        if frame.len() < 3 {
+            .find(|t| sentence_realises(&sentence, t))
+            .cloned()
+        else {
+            continue;
+        };
+        let frame = frame_for_sentence(&sentence, Some(&triple.relation));
+        if frame.len() < 3 || frame.roles.len() != sentence.len() {
             continue;
         }
         for (tok, role) in sentence.iter().zip(frame.roles.iter()) {
@@ -256,40 +367,69 @@ pub fn extract_discourse<const WORDS: usize>(
         if let Some(existing) = model.frames.iter_mut().find(|f| f.key() == frame.key()) {
             existing.count += 1;
         } else {
-            model.frames.push(frame);
+            model.frames.push(frame.clone());
+        }
+        let template = TripleTemplate {
+            triple,
+            frame,
+            slots: sentence,
+            count: 1,
+        };
+        if let Some(existing) = model
+            .templates
+            .iter_mut()
+            .find(|t| t.key() == template.key())
+        {
+            existing.count += 1;
+        } else {
+            model.templates.push(template);
         }
     }
     model.triples = triples;
     model
 }
 
-/// Fill `frame` with concept payloads. `seed` indexes the deterministic choice
-/// among the candidates for each role (so repeated calls with the same seed
-/// produce the same sentence).
+/// Fill `frame` with a triple-coupled payload. The plan's tokens are taken
+/// from one sentence that realised a verified triple with this exact frame, so
+/// subject, relation, modifiers, object and punctuation are always consistent.
+/// `seed` selects deterministically among the matching templates.
 pub fn fill_frame(model: &DiscourseModel, frame: &SyntaxFrame, seed: usize) -> Option<DiscoursePlan> {
     if frame.is_empty() {
         return None;
     }
-    let mut tokens = Vec::with_capacity(frame.roles.len());
-    for (pos, role) in frame.roles.iter().enumerate() {
-        let cands = model.role_candidates(*role);
-        if cands.is_empty() {
-            return None;
-        }
-        let pick = cands[(seed.wrapping_add(pos)) % cands.len()].clone();
-        tokens.push(pick);
+    let matching = model.templates_for_frame(frame);
+    if matching.is_empty() {
+        return None;
     }
+    let t = matching[seed % matching.len()];
     Some(DiscoursePlan {
-        frame: frame.clone(),
-        tokens,
-        source_triple: None,
+        frame: t.frame.clone(),
+        tokens: t.slots.clone(),
+        source_triple: Some(t.triple.clone()),
     })
 }
 
-/// Generate a sentence by filling the most-observed frame with fresh payloads.
+/// Generate a sentence by filling the most-observed frame from a verified
+/// triple's own sentence template.
 pub fn generate(model: &DiscourseModel, seed: usize) -> Option<String> {
+    if model.templates.is_empty() {
+        return None;
+    }
     let frame = model.best_frame()?;
-    fill_frame(model, frame, seed).map(|p| p.render())
+    fill_frame(model, frame, seed)
+        .or_else(|| {
+            // The best frame may have no triple-bound template; fall back to the
+            // first template's frame rather than emitting an uncoupled sentence.
+            let mut ordered: Vec<&TripleTemplate> = model.templates.iter().collect();
+            ordered.sort_by(|a, b| a.key().cmp(&b.key()));
+            let t = ordered[seed % ordered.len()];
+            Some(DiscoursePlan {
+                frame: t.frame.clone(),
+                tokens: t.slots.clone(),
+                source_triple: Some(t.triple.clone()),
+            })
+        })
+        .map(|p| p.render())
 }
 
 #[cfg(test)]
@@ -309,6 +449,25 @@ mod tests {
         assert_eq!(frame.roles[4], SlotRole::Object);
         assert_eq!(frame.roles[5], SlotRole::Punctuation);
         assert_eq!(frame.key(), "SUBJ REL DET ADJ OBJ PUNCT");
+    }
+
+    #[test]
+    fn determiner_is_never_subject_and_noun_is_never_adjective() {
+        // A fragment that opens with a determiner must not classify it as SUBJ.
+        let toks: Vec<String> = ["a", "red", "car", "."]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let frame = frame_for_sentence(&toks, None);
+        assert!(frame.roles.iter().all(|r| *r != SlotRole::Subject));
+        // A real sentence: the noun (car) is the object, never an adjective.
+        let toks: Vec<String> = ["Alice", "owns", "a", "red", "car", "."]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let frame = frame_for_sentence(&toks, Some("owns"));
+        assert_eq!(frame.roles[4], SlotRole::Object);
+        assert_ne!(frame.roles[4], SlotRole::Adjective);
     }
 
     #[test]
@@ -338,5 +497,26 @@ mod tests {
         let a = generate(&model, 7);
         let b = generate(&model, 7);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn generation_is_coupled_to_a_verified_triple() {
+        let g = SparseGraph::<32>::new(23);
+        crate::ingest::ingest_text(
+            &g,
+            "Alice owns a red car. Bob owns a blue bike. Carol owns a green boat.",
+            &crate::ingest::IngestConfig::default(),
+        );
+        let model = extract_discourse(&g, 64);
+        assert!(!model.templates.is_empty());
+        let frame = model.best_frame().cloned().unwrap();
+        for seed in 0..6 {
+            let plan = fill_frame(&model, &frame, seed).expect("plan");
+            let triple = plan.source_triple.as_ref().expect("source triple must be set");
+            // Every plan must contain its own triple's subject, relation and object.
+            assert!(plan.tokens.iter().any(|t| t.eq_ignore_ascii_case(&triple.subject)));
+            assert!(plan.tokens.iter().any(|t| t.eq_ignore_ascii_case(&triple.relation)));
+            assert!(plan.tokens.iter().any(|t| t.eq_ignore_ascii_case(&triple.object)));
+        }
     }
 }

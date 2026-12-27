@@ -2,7 +2,7 @@ use clap::Parser;
 use hsg_engine::dream::DreamConfig;
 use hsg_engine::ingest::{ingest_text, IngestConfig};
 use hsg_engine::memory::{MemoryMonitor, RamCeiling};
-use hsg_engine::persist::{load_hsg, save_hsg};
+use hsg_engine::persist::save_hsg;
 use hsg_engine::{Engine, ThinkConfig};
 use std::path::PathBuf;
 #[derive(Parser, Debug)]
@@ -124,15 +124,33 @@ fn run<const WORDS: usize>(args: &Args, cfg: &ThinkConfig) {
         .map(|c| c.label())
         .unwrap_or("custom");
     let engine = match &args.load {
-        Some(path) => match load_hsg::<WORDS>(path) {
-            Ok((graph, header)) => {
-                eprintln!(
-                    "loaded {} (label={:?}) -> {} nodes / {} edges",
-                    path.display(),
-                    header.label,
-                    graph.node_count(),
-                    graph.edge_count()
+        Some(path) => match hsg_engine::persist::load_hsg_raw(path) {
+            Ok((raw, header)) => {
+                let native = raw.words;
+                let state = raw.temporal_state.clone();
+                let graph = hsg_engine::graph::SparseGraph::<WORDS>::from_snapshot(
+                    raw.into_snapshot::<WORDS>(),
                 );
+                graph.restore_temporal_state(state);
+                if native == WORDS {
+                    eprintln!(
+                        "loaded {} (label={:?}) -> {} nodes / {} edges",
+                        path.display(),
+                        header.label,
+                        graph.node_count(),
+                        graph.edge_count()
+                    );
+                } else {
+                    eprintln!(
+                        "loaded {} (label={:?}, native {} bits) -> {} nodes / {} edges (expanded to {} bits)",
+                        path.display(),
+                        header.label,
+                        native * 64,
+                        graph.node_count(),
+                        graph.edge_count(),
+                        WORDS * 64
+                    );
+                }
                 Engine { graph }
             }
             Err(e) => {
@@ -151,14 +169,31 @@ fn run<const WORDS: usize>(args: &Args, cfg: &ThinkConfig) {
                 None
             };
             match auto {
-                Some(path) => match load_hsg::<WORDS>(&path) {
-                    Ok((graph, _header)) => {
-                        eprintln!(
-                            "resumed model {} -> {} nodes / {} edges",
-                            path.display(),
-                            graph.node_count(),
-                            graph.edge_count()
+                Some(path) => match hsg_engine::persist::load_hsg_raw(&path) {
+                    Ok((raw, _header)) => {
+                        let native = raw.words;
+                        let state = raw.temporal_state.clone();
+                        let graph = hsg_engine::graph::SparseGraph::<WORDS>::from_snapshot(
+                            raw.into_snapshot::<WORDS>(),
                         );
+                        graph.restore_temporal_state(state);
+                        if native == WORDS {
+                            eprintln!(
+                                "resumed model {} -> {} nodes / {} edges",
+                                path.display(),
+                                graph.node_count(),
+                                graph.edge_count()
+                            );
+                        } else {
+                            eprintln!(
+                                "resumed model {} (native {} bits) -> {} nodes / {} edges (expanded to {} bits)",
+                                path.display(),
+                                native * 64,
+                                graph.node_count(),
+                                graph.edge_count(),
+                                WORDS * 64
+                            );
+                        }
                         Engine { graph }
                     }
                     Err(e) => {

@@ -274,6 +274,19 @@ impl<const WORDS: usize> HyperVector<WORDS> {
         }
         out
     }
+
+    /// Deterministically widen a vector from `SRC` words to `WORDS` words by
+    /// repeating the source word array. Every source bit appears `WORDS / SRC`
+    /// times, so every Hamming distance (and therefore every similarity ratio)
+    /// is scaled by exactly `WORDS / SRC` and no new bit is invented. `WORDS`
+    /// must be a multiple of `SRC` (2048 -> 8192 is a 4x repeat).
+    pub fn expand_from<const SRC: usize>(src: &HyperVector<SRC>) -> Self {
+        let mut out = Self::zero();
+        for i in 0..WORDS {
+            out.words[i] = src.words[i % SRC];
+        }
+        out
+    }
 }
 
 /// Integer similarity in permille (1000 = identical). No floats in the core.

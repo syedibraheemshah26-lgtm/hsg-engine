@@ -19,11 +19,48 @@
 
 use crate::hypervector::HyperVector;
 use crate::tokenizer::{TokenKind, Tokenizer};
+use dashmap::DashMap;
+use std::sync::{Arc, OnceLock};
 
 /// Character n-gram size for subword blending.
 pub const NGRAM_SIZE: usize = 3;
 /// Weight of the full-token hash inside the blend (n-grams get weight 1).
 pub const FULL_TOKEN_WEIGHT: u32 = 3;
+
+/// Cap on cached token vectors per bit width. Bounded so a web crawl cannot
+/// grow the cache without limit; once full, new tokens are simply recomputed.
+const SUBWORD_CACHE_MAX: usize = 65_536;
+
+/// Per-width memo table: `words -> (token -> vector words)`. Storing the raw
+/// `[u64; WORDS]` as a shared `Arc<Vec<u64>>` lets any `WORDS` instantiation
+/// reuse one global cache without a per-monomorphization static. The cache is
+/// keyed by `(words, token)`; `subword_vector` is pure, so memoizing is safe.
+static SUBWORD_CACHE: OnceLock<DashMap<usize, DashMap<String, Arc<Vec<u64>>>>> = OnceLock::new();
+
+fn subword_cache() -> &'static DashMap<usize, DashMap<String, Arc<Vec<u64>>>> {
+    SUBWORD_CACHE.get_or_init(DashMap::new)
+}
+
+fn cache_lookup<const WORDS: usize>(token: &str) -> Option<HyperVector<WORDS>> {
+    let outer = subword_cache();
+    let inner = outer.get(&WORDS)?;
+    let entry = inner.get(token)?;
+    if entry.len() != WORDS {
+        return None;
+    }
+    let mut words = [0u64; WORDS];
+    words.copy_from_slice(entry.as_slice());
+    Some(HyperVector { words })
+}
+
+fn cache_insert<const WORDS: usize>(token: &str, v: &HyperVector<WORDS>) {
+    let outer = subword_cache();
+    let inner = outer.entry(WORDS).or_default();
+    if inner.len() >= SUBWORD_CACHE_MAX && !inner.contains_key(token) {
+        return;
+    }
+    inner.insert(token.to_string(), Arc::new(v.words.to_vec()));
+}
 
 /// Character n-grams of `token`, padded with `^`/`$` boundaries.
 /// Non-alphabetic tokens and tokens shorter than `NGRAM_SIZE` yield no n-grams.
@@ -50,16 +87,22 @@ pub fn char_ngrams(token: &str) -> Vec<String> {
 /// Tokens with no n-grams (punctuation, numbers, very short words) keep the
 /// plain `Tokenizer::encode` hash, so their exact vectors are unchanged.
 pub fn subword_vector<const WORDS: usize>(token: &str) -> HyperVector<WORDS> {
+    if let Some(hit) = cache_lookup::<WORDS>(token) {
+        return hit;
+    }
     let ngrams = char_ngrams(token);
-    if ngrams.is_empty() {
-        return Tokenizer::encode::<WORDS>(token);
-    }
-    let mut parts: Vec<(HyperVector<WORDS>, u32)> =
-        vec![(Tokenizer::encode::<WORDS>(token), FULL_TOKEN_WEIGHT)];
-    for ng in ngrams {
-        parts.push((Tokenizer::encode::<WORDS>(&ng), 1));
-    }
-    HyperVector::bundle_weighted(&parts)
+    let v = if ngrams.is_empty() {
+        Tokenizer::encode::<WORDS>(token)
+    } else {
+        let mut parts: Vec<(HyperVector<WORDS>, u32)> =
+            vec![(Tokenizer::encode::<WORDS>(token), FULL_TOKEN_WEIGHT)];
+        for ng in ngrams {
+            parts.push((Tokenizer::encode::<WORDS>(&ng), 1));
+        }
+        HyperVector::bundle_weighted(&parts)
+    };
+    cache_insert::<WORDS>(token, &v);
+    v
 }
 
 /// Fold a token's strongest distributional neighbours into its vector.

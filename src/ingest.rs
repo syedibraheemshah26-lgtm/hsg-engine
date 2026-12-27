@@ -66,6 +66,9 @@ pub fn ingest_tokens<const WORDS: usize>(
 ) -> IngestReport {
     let start = std::time::Instant::now();
     let chunk_len = cfg.chunk_tokens.max(MIN_CHUNK_TOKENS);
+    // Each ingested document advances the temporal epoch. The state pass below
+    // runs after training so it sees the same token nodes the graph created.
+    graph.tick_epoch();
 
     let build_pool = || {
         if cfg.threads > 0 {
@@ -107,6 +110,9 @@ pub fn ingest_tokens<const WORDS: usize>(
         });
     }
 
+    // Exclusive-state pass over the full stream (deterministic, after training).
+    graph.record_states_from_tokens(tokens);
+
     IngestReport {
         tokens: tokens.len(),
         chunks: ranges.len(),
@@ -143,6 +149,7 @@ pub fn ingest_tokens_controlled<const WORDS: usize>(
         .map(|s| (s, (s + chunk_len).min(tokens.len())))
         .collect();
     ctl.set_total(tokens.len() as u64);
+    graph.tick_epoch();
     let threads_used = if cfg.threads > 0 {
         cfg.threads
     } else {
@@ -160,6 +167,9 @@ pub fn ingest_tokens_controlled<const WORDS: usize>(
         ctl.add((e - s) as u64);
     }
     let done = ctl.progress().0 as usize;
+    // The consumed portion of the stream is the first `done` tokens; run the
+    // exclusive-state pass over exactly that prefix.
+    graph.record_states_from_tokens(&tokens[..done.min(tokens.len())]);
     (
         IngestReport {
             tokens: done,
@@ -275,6 +285,6 @@ mod tests {
         m.add(1000);
         m.add(500);
         assert_eq!(m.tokens(), 1500);
-        assert!(m.tokens_per_sec() >= 0);
+
     }
 }

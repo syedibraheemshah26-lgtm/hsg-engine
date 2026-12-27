@@ -155,6 +155,13 @@ fn horizon_weight(h: Horizon) -> u64 {
     }
 }
 
+/// A parsed question: the subject/relation/object slots it mentions.
+struct QuestionSlots {
+    subject: Option<String>,
+    relation: Option<String>,
+    object: Option<String>,
+}
+
 pub struct Engine<const WORDS: usize> {
     pub graph: SparseGraph<WORDS>,
 }
@@ -598,6 +605,231 @@ impl<const WORDS: usize> Engine<WORDS> {
         crate::analogy::solve_analogy(&self.graph, a, b, c)
     }
 
+    /// True when `prompt` looks like a question (ends with `?` or opens with a
+    /// wh-word / auxiliary), so it should be answered by fact verification
+    /// rather than next-token continuation.
+    fn is_question(prompt: &str, tokens: &[String]) -> bool {
+        if prompt.trim_end().ends_with('?') {
+            return true;
+        }
+        tokens
+            .first()
+            .map(|t| {
+                matches!(
+                    t.to_ascii_lowercase().as_str(),
+                    "what" | "who" | "where" | "does" | "do" | "did" | "can" | "has" | "have"
+                )
+            })
+            .unwrap_or(false)
+    }
+
+    /// A parsed question: the subject/relation/object slots it mentions.
+    fn parse_question(words: &[String]) -> QuestionSlots {
+        let is_wh = words
+            .first()
+            .map(|t| {
+                matches!(
+                    t.to_ascii_lowercase().as_str(),
+                    "what" | "who" | "where" | "when"
+                )
+            })
+            .unwrap_or(false);
+        // The relation word: the first token with a known relation family that
+        // is not a wh-word/auxiliary.
+        let rel_idx = words.iter().position(|t| {
+            !matches!(
+                t.to_ascii_lowercase().as_str(),
+                "what" | "who" | "where" | "when" | "does" | "do" | "did" | "is" | "are" | "was"
+                    | "were" | "can" | "has" | "have"
+            ) && crate::graph::relation_family(t).is_some()
+        });
+        let relation = rel_idx.map(|i| words[i].clone());
+        // Content words that are not function words/auxiliaries.
+        let content: Vec<&String> = words
+            .iter()
+            .filter(|t| {
+                !matches!(
+                    t.to_ascii_lowercase().as_str(),
+                    "what" | "who" | "where" | "when" | "does" | "do" | "did" | "is" | "are"
+                        | "was" | "were" | "can" | "has" | "have" | "a" | "an" | "the" | "of"
+                        | "to" | "in" | "on" | "at" | "and" | "or" | "but" | "with" | "for" | "by"
+                        | "from" | "as" | "that" | "this" | "these" | "those" | "it" | "its"
+                        | "his" | "her" | "their" | "my" | "our" | "your" | "not" | "no"
+                )
+            })
+            .collect();
+        let (subject, object) = match rel_idx {
+            Some(ri) => {
+                let before: Vec<&String> = words[..ri]
+                    .iter()
+                    .filter(|t| content.iter().any(|c| *c == *t))
+                    .collect();
+                let after: Vec<&String> = words[ri + 1..]
+                    .iter()
+                    .filter(|t| content.iter().any(|c| *c == *t))
+                    .collect();
+                let subject = if is_wh && before.is_empty() {
+                    None
+                } else {
+                    before.first().map(|s| (*s).clone())
+                };
+                let object = after.last().map(|s| (*s).clone());
+                (subject, object)
+            }
+            None => {
+                let subject = content.first().map(|s| (*s).clone());
+                (subject, None)
+            }
+        };
+        QuestionSlots {
+            subject,
+            relation,
+            object,
+        }
+    }
+
+    /// Tokens that must not be emitted as the object of the prompt's state
+    /// subject: object tokens of facts that have been superseded by a newer
+    /// state. Looks for the most recent state verb in `working_tokens` and the
+    /// nearest content subject before it.
+    fn superseded_object_tokens(&self, working_tokens: &[String]) -> Vec<String> {
+        // Find the last state verb in the working context.
+        let mut state_idx: Option<(usize, u8)> = None;
+        for (i, t) in working_tokens.iter().enumerate().rev() {
+            if let Some((kind, _)) = crate::graph::state_effect(t) {
+                state_idx = Some((i, kind));
+                break;
+            }
+        }
+        let Some((i, kind)) = state_idx else {
+            return Vec::new();
+        };
+        // Nearest content word before the verb is the subject.
+        let Some(subj_tok) = working_tokens[..i].iter().rev().find(|t| {
+            crate::subword::is_content_token(t) && !crate::graph::is_negation(t)
+        }) else {
+            return Vec::new();
+        };
+        let Some(subj_id) = self.graph.token_map.get(subj_tok.as_str()).map(|v| *v.value())
+        else {
+            return Vec::new();
+        };
+        // The current object is allowed; everything marked superseded for this
+        // (subject, kind) is not.
+        let current = self.graph.current_state(subj_id, kind).map(|(o, _)| o);
+        let mut out: Vec<String> = Vec::new();
+        for (s, o, k, _epoch) in self.graph.superseded_state_list() {
+            if s != subj_id || k != kind || Some(o) == current {
+                continue;
+            }
+            if let Some(tok) = self.graph.nodes.get(&o).and_then(|n| n.token.clone()) {
+                out.push(tok);
+            }
+        }
+        out
+    }
+
+    /// Answer a question by verifying against current graph facts. Returns
+    /// `None` when the question is not a fact question or nothing is known, so
+    /// the caller falls through to generation.
+    fn answer_question(&self, _prompt: &str, tokens: &[String]) -> Option<String> {
+        let words: Vec<String> = tokens
+            .iter()
+            .filter(|t| !crate::graph::ends_sentence(t))
+            .cloned()
+            .collect();
+        if words.is_empty() {
+            return None;
+        }
+        let q = Self::parse_question(&words);
+        let relation = q.relation.clone()?;
+        let family = crate::graph::relation_family(&relation)?;
+        // Ownership / location state questions go through the temporal state
+        // map so superseded values are never answered as current.
+        if matches!(family, "owns" | "located" | "sold" | "left") {
+            let kind = crate::graph::state_effect(&relation).map(|(k, _)| k).unwrap_or(0);
+            // "Who owns a car?" -> find the subject whose current state is car.
+            if family == "owns" && q.subject.is_none() {
+                if let Some(obj) = &q.object {
+                    let obj_id = self.graph.token_map.get(obj.as_str()).map(|v| *v.value())?;
+                    for entry in self.graph.state_current_entries() {
+                        let ((subj_id, k), (cur_obj, _)) = entry;
+                        if k == kind && cur_obj == obj_id {
+                            if let Some(tok) = self
+                                .graph
+                                .nodes
+                                .get(&subj_id)
+                                .and_then(|n| n.token.clone())
+                            {
+                                return Some(tok);
+                            }
+                        }
+                    }
+                }
+                return None;
+            }
+            let subject = q.subject.clone()?;
+            let subj_id = self.graph.token_map.get(subject.as_str()).map(|v| *v.value())?;
+            let current = self.graph.current_state(subj_id, kind);
+            if let Some(obj) = &q.object {
+                let obj_id = self.graph.token_map.get(obj.as_str()).map(|v| *v.value());
+                let matches_current = current
+                    .as_ref()
+                    .map(|(cur, _)| Some(*cur) == obj_id)
+                    .unwrap_or(false);
+                if matches_current {
+                    return Some("yes".to_string());
+                }
+                // The premise is false: refuse it and state the stored fact.
+                if let Some((cur, rel)) = &current {
+                    if let Some(cur_tok) = self
+                        .graph
+                        .nodes
+                        .get(cur)
+                        .and_then(|n| n.token.clone())
+                    {
+                        let label = crate::graph::family_label(
+                            crate::graph::relation_family(rel).unwrap_or("owns"),
+                        );
+                        return Some(format!("no , {subject} {label} {cur_tok}"));
+                    }
+                }
+                return Some("no".to_string());
+            }
+            // Open question: "What does Alice own?"
+            if let Some((cur, rel)) = current {
+                if let Some(cur_tok) = self.graph.nodes.get(&cur).and_then(|n| n.token.clone()) {
+                    let _ = rel;
+                    return Some(cur_tok);
+                }
+            }
+            return None;
+        }
+        // General yes/no verification: check the triple exists as an observed
+        // fact (extract_triples) or an edge between the two token nodes.
+        let subject = q.subject.clone()?;
+        let object = q.object.clone()?;
+        let triples = crate::analogy::extract_triples(&self.graph, 512);
+        let found = triples.iter().any(|t| {
+            t.subject.eq_ignore_ascii_case(&subject)
+                && t.object.eq_ignore_ascii_case(&object)
+                && crate::graph::relation_family(&t.relation) == Some(family)
+        });
+        if found {
+            return Some("yes".to_string());
+        }
+        // State fact that was superseded: premise is false.
+        if let (Some(s), Some(o)) = (
+            self.graph.token_map.get(subject.as_str()).map(|v| *v.value()),
+            self.graph.token_map.get(object.as_str()).map(|v| *v.value()),
+        ) {
+            if !self.graph.state_fact_is_current(s, o, &relation) {
+                return Some("no".to_string());
+            }
+        }
+        None
+    }
+
     /// Answer a prompt: symbolic trigger first, then graph recall/reasoning.
     pub fn think(&self, prompt: &str, cfg: &ThinkConfig) -> (String, ThoughtTrace) {
         let prompt_tokens = Self::prompt_tokens(prompt);
@@ -618,6 +850,15 @@ impl<const WORDS: usize> Engine<WORDS> {
             let result = trigger.result_string();
             trace.predicted.push((result.clone(), u32::MAX));
             return (result, trace);
+        }
+
+        // 1b. Question / fact verification: answer from current facts and
+        // refuse a false premise instead of freely continuing the question.
+        if Self::is_question(prompt, &prompt_tokens) {
+            if let Some(answer) = self.answer_question(prompt, &prompt_tokens) {
+                trace.predicted.push((answer.clone(), u32::MAX));
+                return (answer, trace);
+            }
         }
 
         // A prompt that already ends a sentence is a complete thought. There
@@ -671,7 +912,11 @@ impl<const WORDS: usize> Engine<WORDS> {
             }
             // Repetition guard: drop tokens already emitted; stop the sentence
             // when the ranking offers nothing new (dense graphs otherwise loop).
-            let filtered: Vec<(NodeId, u64)> = if emitted.is_empty() {
+            // Also drop superseded state objects when the context sets an
+            // exclusive state (e.g. "Alice owns" must not continue with a
+            // car she sold).
+            let superseded_objs = self.superseded_object_tokens(&working_tokens);
+            let mut filtered: Vec<(NodeId, u64)> = if emitted.is_empty() {
                 ranked.clone()
             } else {
                 let kept: Vec<(NodeId, u64)> = ranked
@@ -684,6 +929,17 @@ impl<const WORDS: usize> Engine<WORDS> {
                 }
                 kept
             };
+            if !superseded_objs.is_empty() {
+                // Prune even when it empties the list: continuing with a
+                // superseded fact would be a wrong answer, so stop instead.
+                filtered.retain(|(id, _)| {
+                    let lbl = self.node_label(*id);
+                    !superseded_objs.iter().any(|s| s.eq_ignore_ascii_case(&lbl))
+                });
+                if filtered.is_empty() {
+                    break;
+                }
+            }
             let Some(next_id) = self.pick_token(&filtered, cfg) else {
                 break;
             };
