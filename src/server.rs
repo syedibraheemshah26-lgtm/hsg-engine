@@ -150,12 +150,28 @@ impl<const WORDS: usize> AppState<WORDS> {
 }
 
 /// Keep model names to a safe filename charset.
+///
+/// Dots are allowed *inside* a name (e.g. `default.backup`) so that a model
+/// listed from disk can always be opened again by the name it is listed as.
+/// Leading/trailing dots and separators are trimmed, which also rules out
+/// `.`/`..` and path traversal; `sanitize_model_name` is not injective (it
+/// maps some different inputs to the same file), so callers that accept an
+/// arbitrary user name should still treat it as a best-effort lookup.
 pub fn sanitize_model_name(name: &str) -> String {
     let cleaned: String = name
         .chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' { c } else { '_' })
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
-    let trimmed = cleaned.trim().trim_matches('.').to_string();
+    let trimmed = cleaned
+        .trim()
+        .trim_matches(|c| c == '.' || c == ' ')
+        .to_string();
     if trimmed.is_empty() {
         "default".into()
     } else {
@@ -317,6 +333,7 @@ pub fn router<const WORDS: usize>(state: Arc<AppState<WORDS>>) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/api/status", get(status))
+        .route("/api/standing", get(standing))
         .route("/api/train", post(train))
         .route("/api/think", post(think))
         .route("/api/analogy", post(analogy))
@@ -472,8 +489,37 @@ async fn think<const WORDS: usize>(
         max_tokens: req.max_tokens.unwrap_or(32).min(512),
         ..Default::default()
     };
-    let (answer, trace) = state.engine().think(&req.prompt, &cfg);
-    Json(serde_json::json!({ "answer": answer, "trace": trace }))
+    let engine = state.engine();
+    let (answer, trace) = engine.think(&req.prompt, &cfg);
+    let mut body = serde_json::json!({ "answer": answer, "trace": trace });
+    // An empty model answers nothing; say so instead of letting the UI show a
+    // blank reply.
+    let nodes = engine.graph.node_count();
+    if nodes == 0 {
+        body["hint"] = serde_json::json!(
+            "This model is empty - it has no learned text yet. Press \"Train now\" in the header to learn the built-in starter corpus, or paste your own text in the Training panel."
+        );
+        body["empty"] = serde_json::json!(true);
+    } else if trace.complete_sentence {
+        body["hint"] = serde_json::json!(
+            "That prompt is already a complete sentence, so there is nothing to continue. Leave off the final period/question mark to ask for the next token."
+        );
+    } else if answer.is_empty() && trace.symbolic.is_none() {
+        body["hint"] = serde_json::json!(
+            "No learned continuation for that prompt. Try wording that appears in the training text, or add text to this model."
+        );
+    }
+    Json(body)
+}
+
+/// GET /api/standing - measure the open model against its own learned
+/// associations and report its stage plus a simulated dense equivalent.
+async fn standing<const WORDS: usize>(
+    State(state): State<Arc<AppState<WORDS>>>,
+) -> Json<crate::standing::StandingReport> {
+    bump(&state);
+    let engine = state.engine();
+    Json(crate::standing::measure(&engine))
 }
 
 async fn analogy<const WORDS: usize>(
@@ -655,7 +701,7 @@ struct ModelRequest {
     bits: Option<usize>,
 }
 
-fn model_info(state_path: &PathBuf) -> serde_json::Value {
+fn model_info<const WORDS: usize>(state_path: &PathBuf) -> serde_json::Value {
     let name = state_path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -668,7 +714,26 @@ fn model_info(state_path: &PathBuf) -> serde_json::Value {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    serde_json::json!({ "name": name, "bytes": bytes, "modified": modified })
+    // Counts come from the header (v2) so listing stays cheap. Legacy v1
+    // headers have no counts, so fall back to loading the file to count; if
+    // it cannot be decoded at this bit width, report `null` (unknown).
+    let (mut nodes, mut edges) = match crate::persist::read_header(state_path) {
+        Ok(h) => (h.nodes, h.edges),
+        Err(_) => (None, None),
+    };
+    if (nodes.is_none() || edges.is_none()) && bytes <= 64 * 1024 * 1024 {
+        if let Ok((g, _)) = crate::persist::load_hsg::<WORDS>(state_path) {
+            nodes = Some(g.node_count() as u64);
+            edges = Some(g.edge_count() as u64);
+        }
+    }
+    serde_json::json!({
+        "name": name,
+        "bytes": bytes,
+        "modified": modified,
+        "nodes": nodes,
+        "edges": edges,
+    })
 }
 
 async fn list_models<const WORDS: usize>(
@@ -680,7 +745,7 @@ async fn list_models<const WORDS: usize>(
         for entry in rd.flatten() {
             let p = entry.path();
             if p.extension().and_then(|e| e.to_str()) == Some("hsg") {
-                models.push(model_info(&p));
+                models.push(model_info::<WORDS>(&p));
             }
         }
     }

@@ -15,6 +15,7 @@ pub mod memory;
 pub mod persist;
 pub mod reason;
 pub mod server;
+pub mod standing;
 pub mod starter;
 pub mod symbolic;
 pub mod tokenizer;

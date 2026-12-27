@@ -46,9 +46,23 @@ matrix multiplication and backpropagation with:
   so the preceding sentence disambiguates. Co-occurrence no longer crosses a
   number token that absorbed its period (e.g. 8080.). Models trained before
   this change still recall via the legacy fallback.
+- Milestone 8 follow-up (model library + measurement):
+  - A prompt that already ends a sentence is complete and is not continued
+    (previously "Alice owns a red car." matched the `"."` node and answered
+    "a city in Rust"); `/api/think` sends a hint explaining why.
+  - Model names may contain dots (`default.pre-m7-context`), so every model
+    listed from disk opens again by the name it is listed as.
+  - Empty models explain themselves: the chat reply and the model list say
+    the model needs training instead of showing a blank answer.
+  - `.hsg` header v2 records node/edge counts (v1 files still load); the
+    model list shows counts and flags empty models.
+  - **Model standing** (`--standing`, `/api/standing`, drawer card): measures
+    learned associations, recall on the model's own learned prompts, a coarse
+    stage (empty / starter / small / medium / large / very large), and a
+    clearly-labelled *simulated* dense-model equivalent (assumption printed).
 ## Usage
 ```bash
-cargo test                         # 104 tests (53 unit + 5 m1 + 8 m2 + 8 m3 + 7 m4 + 6 m5 + 6 m6 + 11 m7)
+cargo test                         # 115 tests (53 unit + 5 m1 + 8 m2 + 8 m3 + 7 m4 + 6 m5 + 6 m6 + 11 m7 + 11 m8)
 cargo run --release -- --serve --port 8080
 ```
 One-shot CLI demos:
@@ -84,6 +98,7 @@ cargo run --release -- --train corpus.txt --serve --port 8080
 |---|---|---|
 | `/` | GET | embedded dark-mode dashboard |
 | `/api/status` | GET | nodes/edges/depth/bytes/RSS/label/uptime |
+| `/api/standing` | GET | model standing: learned associations, recall probe, stage, simulated dense equivalent (with its assumption) |
 | `/api/train` | POST | `{text|file, threads, chunk, consolidate, dream}` |
 | `/api/think` | POST | `{prompt, thinking_steps, creativity, max_tokens}` -> answer + trace |
 | `/api/analogy` | POST | `{a,b,c}` -> `a : b :: c : ?` |
@@ -191,6 +206,13 @@ cargo run --release -- --serve --port 8080 --models-dir models --model default
   model to open it, `rename` to rename, `×` to delete. Models live in
   `--models-dir` (default `models/`), so you choose where they are stored.
 - **Explore card** — analogy solver, consolidate, dream, prune.
+- **Model standing card** — measures the open model: learned associations,
+  recall on its own learned prompts, a coarse stage, and a clearly-labelled
+  *simulated* dense equivalent. Same data from the CLI:
+  `cargo run --release -- --load models/default.hsg --standing`.
+- **Empty models are labelled** — the sidebar marks them "empty — needs
+  training", and opening one (or asking it something) explains what to do
+  instead of returning a blank answer.
 
 ## Layout
 | File | Purpose |
@@ -210,10 +232,12 @@ cargo run --release -- --serve --port 8080 --models-dir models --model default
 | `src/server.rs` | axum router: REST `/api/*`, WebSocket `/ws`, embedded assets, model library, job control |
 | `src/job.rs` | shared pause/resume/stop + progress primitives for background jobs |
 | `src/starter.rs` | built-in starter corpus used when training with no input |
+| `src/standing.rs` | model standing: learned-association count, recall probe, stage, simulated dense equivalent |
 | `src/web.rs` | safe polite crawler: robots.txt, allowlist, SSRF guard, HTML extraction, frontier |
 | `tests/milestone5.rs` | M5 acceptance tests (safety defaults, robots, extraction, links, resume) |
 | `tests/milestone6.rs` | M6 acceptance tests (model library, background jobs, pause/stop) |
 | `tests/milestone7.rs` | M7 acceptance tests (one-click training on the starter corpus, default consolidate/dream) |
+| `tests/milestone8.rs` | M8 acceptance tests (dotted model names, empty-model hints, counts, v1 compat, standing) |
 | `assets/index.html` | dark-mode dashboard (embedded via rust-embed) |
 | `scripts/hsg.ps1` | `hsg` launcher: pull, build, serve |
 | `scripts/install-hsg.ps1` | one-time installer that puts `hsg` on PATH |

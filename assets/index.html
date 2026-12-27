@@ -42,6 +42,8 @@
     cursor: pointer; margin-bottom: 3px; }
   .model:hover { background: #172234; }
   .model.active { background: #1c2940; box-shadow: inset 2px 0 0 var(--accent); }
+  .model.is-empty .name { color: var(--muted); }
+  .model.is-empty .meta { color: var(--warn); }
   .model .info { flex: 1; min-width: 0; }
   .model .name { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .model .meta { font-size: 10px; color: var(--muted); font-family: var(--mono); }
@@ -86,6 +88,8 @@
   .msg.bot { align-self: flex-start; background: var(--panel); border: 1px solid var(--border); }
   .msg.bot .ans { color: var(--accent-2); }
   .msg .trace { display: block; margin-top: 6px; font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
+  .msg .hint-line { color: var(--warn); }
+  .mono { font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
   .msg.sys { align-self: center; background: transparent; border: 0; color: var(--muted); font-size: 11.5px; }
   .hint { color: var(--muted); font-size: 12px; text-align: center; margin: auto; max-width: 460px; line-height: 1.6; }
   .hint code { background: var(--panel-2); padding: 1px 5px; border-radius: 4px; font-family: var(--mono); font-size: 11px; }
@@ -242,6 +246,15 @@
       </div>
       <div class="out" id="opsOut" style="margin-top:9px">-</div>
     </div>
+
+    <div class="card">
+      <h3>Model standing</h3>
+      <p>Measures this model against its own learned associations and places it on a learning scale. The "dense equivalent" is a <b>simulated</b> order-of-magnitude figure, not a capability claim.</p>
+      <div class="row" style="margin-top:8px">
+        <button class="primary" id="btnStanding" style="margin-left:auto">Measure standing</button>
+      </div>
+      <div class="out" id="standingOut" style="margin-top:9px">not measured yet</div>
+    </div>
   </div>
 </div>
 
@@ -277,7 +290,14 @@ async function refreshModels() {
       row.innerHTML = `<div class="info"><div class="name"></div><div class="meta"></div></div>
         <button class="ghost x" title="Delete model">×</button>`;
       row.querySelector('.name').textContent = m.name;
-      row.querySelector('.meta').textContent = fmtBytes(m.bytes) + (m.name === currentModel ? ' · open' : '');
+      const isEmpty = m.nodes === 0;
+      const parts = [fmtBytes(m.bytes)];
+      if (m.nodes != null) parts.push(fmtNum(m.nodes) + ' nodes');
+      else parts.push('legacy file');
+      if (isEmpty) parts.push('empty — needs training');
+      if (m.name === currentModel) parts.push('open');
+      row.querySelector('.meta').textContent = parts.join(' · ');
+      if (isEmpty) row.classList.add('is-empty');
       row.onclick = (e) => { if (e.target.classList.contains('x')) return; openModel(m.name); };
       row.querySelector('.x').onclick = async (e) => {
         e.stopPropagation();
@@ -298,7 +318,10 @@ async function openModel(name) {
     currentModel = d.model;
     clearChat();
     sysMsg(`Opened model "${d.model}" — ${fmtNum(d.nodes)} nodes, ${fmtNum(d.edges)} edges`);
-    await refreshModels(); refreshStatus();
+    if (d.nodes === 0) {
+      sysMsg(`"${d.model}" is empty: it has no learned text yet, so it cannot answer prompts. Press Train now in the header to learn the starter corpus, or open the Train & Crawl drawer and paste your own text.`);
+    }
+    await refreshModels(); refreshStatus(); refreshStanding();
   } catch (err) { toast(err.message, true); }
 }
 $('btnNewModel').onclick = async () => {
@@ -403,10 +426,15 @@ function userMsg(text) {
   const d = document.createElement('div'); d.className = 'msg user'; d.textContent = text;
   chatEl.appendChild(d); chatEl.scrollTop = chatEl.scrollHeight;
 }
-function botMsg(answer, trace) {
+function botMsg(answer, trace, hint) {
   const d = document.createElement('div'); d.className = 'msg bot';
-  const a = document.createElement('span'); a.className = 'ans'; a.textContent = answer || '(no answer)';
+  const a = document.createElement('span'); a.className = 'ans';
+  a.textContent = answer || (hint ? '(no continuation)' : '(no answer)');
   d.appendChild(a);
+  if (hint) {
+    const h = document.createElement('div'); h.className = 'trace hint-line'; h.textContent = hint;
+    d.appendChild(h);
+  }
   if (trace) {
     const bits = [];
     if (trace.thinking_steps) bits.push(`steps ${trace.thinking_steps}`);
@@ -437,7 +465,7 @@ async function sendPrompt() {
       thinking_steps: Number($('optSteps').value) || 0,
       creativity: Number($('optCreativity').value) || 0,
     });
-    botMsg(d.answer, d.trace);
+    botMsg(d.answer, d.trace, d.hint);
   } catch (err) { botMsg('⚠ ' + err.message); }
 }
 $('btnSend').onclick = sendPrompt;
@@ -512,11 +540,42 @@ $('btnPrune').onclick = async () => {
   catch (err) { $('opsOut').textContent = '⚠ ' + err.message; }
 };
 
+/* ---------------- standing ---------------- */
+function renderStanding(s) {
+  const out = $('standingOut');
+  const lines = [];
+  lines.push(`Stage: <b>${s.stage.name}</b> (level ${s.stage.level}) — ${s.stage.note}`);
+  lines.push(`${fmtNum(s.learned_associations)} learned associations · ${fmtNum(s.nodes)} nodes · ${fmtNum(s.edges)} edges · ${fmtBytes(s.memory_bytes)}`);
+  if (s.probe_total > 0) {
+    lines.push(`Recall on its own learned prompts: ${s.probe_exact}/${s.probe_total} (${(s.recall_permille/10).toFixed(1)}%)` +
+      (s.probe_short_total > 0 ? ` · short 2-token prompts: ${s.probe_short_hit}/${s.probe_short_total} (${(s.short_recall_permille/10).toFixed(1)}%)` : ''));
+  } else {
+    lines.push('Recall probe: no labeled context nodes yet (retrain with this build to label them).');
+  }
+  lines.push(`Simulated dense equivalent: <b>~${fmtNum(s.simulated_dense_params)}</b> params — ${s.simulated_dense_class}`);
+  lines.push(`Same memory footprint: ~${fmtNum(s.same_footprint_params)} dense params at FP16`);
+  lines.push(`<i>${s.disclaimer}</i>`);
+  lines.push(`<span class="mono">Assumption: ${s.assumption}</span>`);
+  out.innerHTML = lines.join('<br>');
+}
+async function refreshStanding() {
+  try {
+    const s = await api.get('/api/standing');
+    renderStanding(s);
+  } catch (e) { /* server not ready yet */ }
+}
+$('btnStanding').onclick = async () => {
+  $('standingOut').textContent = 'measuring…';
+  try { renderStanding(await api.get('/api/standing')); }
+  catch (err) { $('standingOut').textContent = '⚠ ' + err.message; }
+};
+
 /* ---------------- boot ---------------- */
 clearChat();
 connectWS();
 refreshModels();
 refreshStatus();
+refreshStanding();
 setInterval(refreshStatus, 3000);
 setInterval(pollJob, 1000);
 </script>

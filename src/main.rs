@@ -89,6 +89,10 @@ struct Args {
     /// Directory to save fetched page text + index.tsv for a growing dataset.
     #[arg(long)]
     corpus_dir: Option<PathBuf>,
+    /// Measure the model: learned associations, recall on its own associations,
+    /// stage, and a simulated dense equivalent (with its assumption).
+    #[arg(long, default_value_t = false)]
+    standing: bool,
 }
 fn main() {
     let args = Args::parse();
@@ -263,6 +267,12 @@ fn run<const WORDS: usize>(args: &Args, cfg: &ThinkConfig) {
                 None => eprintln!("analogy: no vocabulary candidate"),
             }
             println!("{}", r.answer.unwrap_or_default());
+        }
+    }
+    if args.standing {
+        let report = hsg_engine::standing::measure(&engine);
+        for line in report.lines() {
+            println!("{line}");
         }
     }
     if !args.prompt.is_empty() {

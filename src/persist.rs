@@ -3,8 +3,9 @@
 //!
 //! The `.hsg` format:
 //!   magic  : b"HSG1"        (4 bytes)
-//!   version: u32 LE         (1)
-//!   words  : u32 LE         (vector words: 16 / 32 / 64)
+//!   version: u32 LE         (1 / 2)
+//!   header : bincode(SnapshotHeader)  (v1: words, seed, label;
+//!                                      v2: + nodes, edges)
 //!   payload: bincode(GraphSnapshot<WORDS>)
 
 use crate::graph::{GraphSnapshot, SparseGraph};
@@ -14,7 +15,9 @@ use std::io::{Read, Write};
 use std::path::Path;
 
 pub const HSG_MAGIC: &[u8; 4] = b"HSG1";
-pub const HSG_VERSION: u32 = 1;
+pub const HSG_VERSION: u32 = 2;
+/// Version 1 header had no node/edge counts; those files still load.
+pub const HSG_VERSION_LEGACY: u32 = 1;
 
 #[derive(Debug)]
 pub enum PersistError {
@@ -55,6 +58,35 @@ pub struct SnapshotHeader {
     pub words: u32,
     pub seed: u64,
     pub label: String,
+    /// Node count at save time (`None` in legacy v1 headers).
+    pub nodes: Option<u64>,
+    /// Edge count at save time (`None` in legacy v1 headers).
+    pub edges: Option<u64>,
+}
+
+/// Version-1 header (no counts). Deserialized only to upgrade old files.
+#[derive(Deserialize)]
+struct SnapshotHeaderV1 {
+    words: u32,
+    seed: u64,
+    label: String,
+}
+
+impl SnapshotHeader {
+    fn from_v1(v1: SnapshotHeaderV1) -> Self {
+        Self {
+            words: v1.words,
+            seed: v1.seed,
+            label: v1.label,
+            nodes: None,
+            edges: None,
+        }
+    }
+}
+
+/// True for a known header version (current or legacy).
+fn supported_version(v: u32) -> bool {
+    v == HSG_VERSION || v == HSG_VERSION_LEGACY
 }
 
 /// Save a graph to `path` as a binary `.hsg` snapshot (atomic via tmp+rename).
@@ -68,6 +100,8 @@ pub fn save_hsg<const WORDS: usize>(
         words: WORDS as u32,
         seed: snapshot.seed,
         label: label.to_string(),
+        nodes: Some(snapshot.nodes.len() as u64),
+        edges: Some(snapshot.edges.len() as u64),
     };
     let header_bytes = bincode::serialize(&header).map_err(|e| PersistError::Encode(e.to_string()))?;
     let payload = bincode::serialize(&snapshot).map_err(|e| PersistError::Encode(e.to_string()))?;
@@ -100,15 +134,14 @@ pub fn load_hsg<const WORDS: usize>(path: &Path) -> Result<(SparseGraph<WORDS>, 
         return Err(PersistError::BadMagic);
     }
     let version = u32::from_le_bytes(buf[4..8].try_into().unwrap());
-    if version != HSG_VERSION {
+    if !supported_version(version) {
         return Err(PersistError::BadVersion(version));
     }
     let header_len = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
     if buf.len() < 12 + header_len {
         return Err(PersistError::Decode("truncated header".into()));
     }
-    let header: SnapshotHeader = bincode::deserialize(&buf[12..12 + header_len])
-        .map_err(|e| PersistError::Decode(e.to_string()))?;
+    let header = decode_header(&buf[12..12 + header_len], version)?;
     if header.words as usize != WORDS {
         return Err(PersistError::BadWidth {
             found: header.words as usize * 64,
@@ -118,6 +151,17 @@ pub fn load_hsg<const WORDS: usize>(path: &Path) -> Result<(SparseGraph<WORDS>, 
     let snapshot: GraphSnapshot<WORDS> = bincode::deserialize(&buf[12 + header_len..])
         .map_err(|e| PersistError::Decode(e.to_string()))?;
     Ok((SparseGraph::from_snapshot(snapshot), header))
+}
+
+/// Decode a header payload for a known version, upgrading legacy v1 headers.
+fn decode_header(bytes: &[u8], version: u32) -> Result<SnapshotHeader, PersistError> {
+    if version == HSG_VERSION_LEGACY {
+        bincode::deserialize::<SnapshotHeaderV1>(bytes)
+            .map(SnapshotHeader::from_v1)
+            .map_err(|e| PersistError::Decode(e.to_string()))
+    } else {
+        bincode::deserialize::<SnapshotHeader>(bytes).map_err(|e| PersistError::Decode(e.to_string()))
+    }
 }
 
 /// Metadata-only probe for a `.hsg` file (no graph rebuild needed).
@@ -131,7 +175,7 @@ pub fn read_header(path: &Path) -> Result<SnapshotHeader, PersistError> {
     let mut version_buf = [0u8; 4];
     file.read_exact(&mut version_buf)?;
     let version = u32::from_le_bytes(version_buf);
-    if version != HSG_VERSION {
+    if !supported_version(version) {
         return Err(PersistError::BadVersion(version));
     }
     let mut len_buf = [0u8; 4];
@@ -139,7 +183,7 @@ pub fn read_header(path: &Path) -> Result<SnapshotHeader, PersistError> {
     let header_len = u32::from_le_bytes(len_buf) as usize;
     let mut header_buf = vec![0u8; header_len];
     file.read_exact(&mut header_buf)?;
-    bincode::deserialize(&header_buf).map_err(|e| PersistError::Decode(e.to_string()))
+    decode_header(&header_buf, version)
 }
 
 /// Append-only cold-edge spill log: pruned edges are written here so they can

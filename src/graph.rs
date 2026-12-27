@@ -110,6 +110,38 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
         self.edges.len()
     }
 
+    /// Observed context -> token edge weight learned so far (the engine's
+    /// associative memory size, in units of single-token predictions).
+    pub fn learned_transitions(&self) -> u64 {
+        let mut total = 0u64;
+        for node in self.nodes.iter() {
+            if node.depth != 1 {
+                continue;
+            }
+            for nb in self.outgoing(node.id, false) {
+                if nb.edge_type == EdgeType::Observed && nb.horizon == Horizon::Immediate {
+                    if self
+                        .nodes
+                        .get(&nb.node)
+                        .map(|n| n.depth == 0 && n.token.is_some())
+                        .unwrap_or(false)
+                    {
+                        total = total.saturating_add(nb.weight as u64);
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    /// Join a context window into a readable label for a depth-1 node.
+    pub fn context_label(tokens: &[String]) -> Option<String> {
+        if tokens.is_empty() {
+            return None;
+        }
+        Some(format!("ctx[{}]", crate::reason::join_tokens(tokens)))
+    }
+
     /// Node counts broken down by hierarchy depth: [token, context, super-2, super-3, super-4].
     pub fn node_depth_counts(&self) -> [usize; 5] {
         let mut counts = [0usize; 5];
@@ -215,6 +247,17 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
     /// deterministic: two workers resolving the same context vector see the
     /// same node instead of racing to allocate duplicates.
     pub fn find_or_create_context(&self, vector: &HyperVector<WORDS>) -> NodeId {
+        self.find_or_create_context_labeled(vector, None)
+    }
+
+    /// Like `find_or_create_context`, but records a human-readable label
+    /// (`ctx[...]`) when a new node is allocated. Used by training so the
+    /// engine can later be measured against its own learned associations.
+    pub fn find_or_create_context_labeled(
+        &self,
+        vector: &HyperVector<WORDS>,
+        label: Option<String>,
+    ) -> NodeId {
         let _guard = self.context_lock.lock();
         let radius = context_match_radius::<WORDS>();
         let cands = self.lsh.read().candidates(vector);
@@ -233,7 +276,7 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
         if let Some((id, _)) = best {
             id
         } else {
-            self.alloc_node(vector.clone(), None, 1)
+            self.alloc_node_labeled(vector.clone(), None, label, 1)
         }
     }
 
@@ -531,14 +574,20 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
             let mut ctx_node = None;
             if !context.is_empty() {
                 let ctx_vec = self.context_vector(&context);
-                let node = self.find_or_create_context(&ctx_vec);
+                let node = self.find_or_create_context_labeled(
+                    &ctx_vec,
+                    Self::context_label(&context),
+                );
                 self.add_edge(node, tok_node, EdgeType::Observed, Horizon::Immediate);
                 self.touch(node);
                 ctx_node = Some(node);
             }
             if legacy.len() > context.len() {
                 let legacy_vec = self.context_vector(&legacy);
-                let legacy_node = self.find_or_create_context(&legacy_vec);
+                let legacy_node = self.find_or_create_context_labeled(
+                    &legacy_vec,
+                    Self::context_label(&legacy),
+                );
                 if Some(legacy_node) != ctx_node {
                     self.add_edge(legacy_node, tok_node, EdgeType::Observed, Horizon::Immediate);
                     self.touch(legacy_node);

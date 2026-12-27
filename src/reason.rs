@@ -59,6 +59,8 @@ pub struct ThoughtTrace {
     pub used_synthetic: bool,
     pub creativity_permille: u32,
     pub thinking_steps: u32,
+    /// The prompt already ended a sentence, so there was nothing to continue.
+    pub complete_sentence: bool,
 }
 
 /// Integer weight of an edge horizon: nearer context = stronger activation.
@@ -499,6 +501,7 @@ impl<const WORDS: usize> Engine<WORDS> {
             used_synthetic: false,
             creativity_permille: cfg.creativity_permille,
             thinking_steps: cfg.thinking_steps,
+            complete_sentence: false,
         };
 
         // 1. Deterministic symbolic trigger: exact answer at max confidence.
@@ -506,6 +509,19 @@ impl<const WORDS: usize> Engine<WORDS> {
             let result = trigger.result_string();
             trace.predicted.push((result.clone(), u32::MAX));
             return (result, trace);
+        }
+
+        // A prompt that already ends a sentence is a complete thought. There
+        // is nothing to continue: the next token would be punctuation (which
+        // fans out to every sentence in the corpus) or a sentence-start word.
+        // Stop here instead of guessing an unrelated sentence.
+        if prompt_tokens
+            .last()
+            .map(|t| crate::graph::ends_sentence(t))
+            .unwrap_or(false)
+        {
+            trace.complete_sentence = true;
+            return (String::new(), trace);
         }
 
         // 2. Graph recall / reasoning.
@@ -520,6 +536,7 @@ impl<const WORDS: usize> Engine<WORDS> {
                 used_synthetic: false,
                 creativity_permille: cfg.creativity_permille,
                 thinking_steps: cfg.thinking_steps,
+                complete_sentence: false,
             };
             let ranked = if cfg.thinking_steps > 0 {
                 self.system2_candidates(
