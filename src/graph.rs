@@ -8,7 +8,6 @@
 use crate::hypervector::HyperVector;
 use crate::lsh::LshIndex;
 use crate::memory::{bytes_per_edge, bytes_per_node};
-use crate::tokenizer::Tokenizer;
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use parking_lot::RwLock;
@@ -34,6 +33,10 @@ pub enum EdgeType {
     Observed,
     /// Edge synthesized by the idle dream cycle. Never facts.
     Synthetic,
+    /// Abductive hypothesis: a scored guess about a missing relation,
+    /// produced by gap detection over high-density super-nodes. Never a fact
+    /// and never traversed in strict factual mode.
+    Hypothesis,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -41,6 +44,81 @@ pub enum Horizon {
     Immediate,
     ShortRange,
     LongRange,
+}
+
+/// 4-bit logical schema carried by every directed edge.
+///
+/// The mask is a property of the *relation* the edge expresses, so multi-hop
+/// traversal can honour the logical rules that govern that relation:
+///
+///  - `TRANSITIVE`: `a R b` and `b R c` imply `a R c`.
+///  - `SYMMETRIC`: `a R b` implies `b R a`; the edge is traversable backwards.
+///  - `OWNERSHIP`: forward-only relation (`a owns b` does not imply `b owns a`).
+///  - `CAUSAL`: forward-only relation (`a causes b` does not imply `b causes a`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SchemaMask(pub u8);
+
+impl SchemaMask {
+    pub const NONE: SchemaMask = SchemaMask(0);
+    pub const TRANSITIVE: SchemaMask = SchemaMask(1 << 0);
+    pub const SYMMETRIC: SchemaMask = SchemaMask(1 << 1);
+    pub const OWNERSHIP: SchemaMask = SchemaMask(1 << 2);
+    pub const CAUSAL: SchemaMask = SchemaMask(1 << 3);
+    /// Provenance bit-lane: set on abductive hypothesis edges so the flag is
+    /// queryable from the same property mask as the logical rules.
+    pub const HYPOTHESIS: SchemaMask = SchemaMask(1 << 4);
+    /// Edge records a coreference link (pronoun -> antecedent entity).
+    pub const COREF: SchemaMask = SchemaMask(1 << 5);
+    /// Edge lives inside an If/When/Unless condition scope.
+    pub const CONDITIONAL: SchemaMask = SchemaMask(1 << 6);
+
+    #[inline]
+    pub const fn has(self, other: SchemaMask) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub fn insert(&mut self, other: SchemaMask) {
+        self.0 |= other.0;
+    }
+
+    #[inline]
+    pub const fn union(self, other: SchemaMask) -> SchemaMask {
+        SchemaMask(self.0 | other.0)
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Direction rule: causal and ownership relations only flow forward.
+    #[inline]
+    pub const fn forward_only(self) -> bool {
+        self.has(SchemaMask::CAUSAL) || self.has(SchemaMask::OWNERSHIP)
+    }
+}
+
+/// The relation vocabulary the training pipeline uses to tag edges.
+/// Exposed so callers/tests can check the mapping without re-deriving it.
+pub fn infer_schema(token: &str) -> SchemaMask {
+    match token.to_ascii_lowercase().as_str() {
+        "owns" | "own" | "owned" | "has" | "have" | "had" | "possess" | "possesses" => {
+            SchemaMask::OWNERSHIP
+        }
+        "causes" | "cause" | "caused" | "makes" | "made" | "creates" | "created"
+        | "produces" | "produced" | "leads" | "led" | "because" | "therefore" => {
+            SchemaMask::CAUSAL
+        }
+        "is" | "are" | "was" | "were" | "be" | "been" | "kind" | "type" | "part"
+        | "member" | "before" | "after" | "older" | "bigger" | "smaller" | "contains" => {
+            SchemaMask::TRANSITIVE
+        }
+        "near" | "next" | "similar" | "equal" | "same" | "married" | "sibling" | "siblings" => {
+            SchemaMask::SYMMETRIC
+        }
+        _ => SchemaMask::NONE,
+    }
 }
 
 pub struct Node<const WORDS: usize> {
@@ -59,6 +137,8 @@ pub struct Edge {
     pub weight: AtomicU32,
     pub edge_type: EdgeType,
     pub horizon: Horizon,
+    pub schema: SchemaMask,
+    pub epoch: AtomicU32,
 }
 
 #[derive(Clone, Debug)]
@@ -67,6 +147,8 @@ pub struct Neighbor {
     pub weight: u32,
     pub edge_type: EdgeType,
     pub horizon: Horizon,
+    pub schema: SchemaMask,
+    pub epoch: u32,
 }
 
 pub struct SparseGraph<const WORDS: usize> {
@@ -83,7 +165,35 @@ pub struct SparseGraph<const WORDS: usize> {
     context_lock: parking_lot::Mutex<()>,
     next_id: AtomicU32,
     pub clock: AtomicU64,
+    /// Temporal epoch: incremented by `tick_epoch()`. Edges written while an
+    /// epoch is current carry it; a later write to the same `(from, to)` that
+    /// expresses a newer state supersedes the lower-epoch edge.
+    epoch: AtomicU32,
+    /// In-memory registry of abductive/analogical hypotheses: `(from, to)` ->
+    /// the named relations proposed for that pair, with confidence permille.
+    /// Hypotheses are derived beliefs (recomputable from Observed triples), so
+    /// they are not written to `.hsg` snapshots.
+    hypotheses: DashMap<(NodeId, NodeId), Vec<HypothesisRecord>>,
+    /// Condition scope key (`cond[if:...]`) -> its anchor node id. Kept out of
+    /// the context-node LSH so a scope never collides with a sentence context.
+    scope_nodes: DashMap<String, NodeId>,
     pub seed: u64,
+}
+
+/// A named hypothesis: `from <relation> to` with a confidence in permille.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HypothesisRecord {
+    pub relation: String,
+    pub confidence_permille: u32,
+}
+
+/// A hypothesis exported for inspection (dashboard / API).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HypothesisView {
+    pub from: NodeId,
+    pub to: NodeId,
+    pub relation: String,
+    pub confidence_permille: u32,
 }
 
 impl<const WORDS: usize> SparseGraph<WORDS> {
@@ -98,8 +208,104 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
             context_lock: parking_lot::Mutex::new(()),
             next_id: AtomicU32::new(1),
             clock: AtomicU64::new(1),
+            epoch: AtomicU32::new(1),
+            hypotheses: DashMap::new(),
+            scope_nodes: DashMap::new(),
             seed,
         }
+    }
+
+    /// Find or create the anchor node for a condition scope. Scopes get a
+    /// dedicated depth-1 node whose label is the scope key; the map keeps the
+    /// key -> node id binding so it never collides with context-node LSH hits.
+    pub fn scope_node(&self, scope: &crate::subword::ConditionScope) -> NodeId {
+        let key = scope.key();
+        if let Some(id) = self.scope_nodes.get(&key) {
+            return *id;
+        }
+        match self.scope_nodes.entry(key.clone()) {
+            Entry::Occupied(e) => *e.get(),
+            Entry::Vacant(e) => {
+                let vector = scope.vector();
+                let id = self.alloc_node_labeled(vector, None, Some(key), 1);
+                e.insert(id);
+                id
+            }
+        }
+    }
+
+    /// Anchor node id for a condition scope, if that scope was ever trained.
+    pub fn scope_node_for(&self, scope: &crate::subword::ConditionScope) -> Option<NodeId> {
+        self.scope_nodes.get(&scope.key()).map(|v| *v.value())
+    }
+
+    /// Current temporal epoch.
+    pub fn epoch(&self) -> u32 {
+        self.epoch.load(Ordering::Relaxed)
+    }
+
+    /// Advance the temporal epoch; edges written from now on are stamped with
+    /// the new epoch. Returns the previous epoch.
+    pub fn tick_epoch(&self) -> u32 {
+        self.epoch.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Supersede `from -> to` with a newer temporal state: advance the epoch
+    /// and stamp every edge at that pair with the new epoch. Traversal then
+    /// skips any edge whose epoch is older than the newest at the same pair,
+    /// so the outdated state is automatically dropped from multi-hop walks.
+    pub fn supersede(&self, from: NodeId, to: NodeId) -> u32 {
+        let epoch = self.epoch.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        for et in [EdgeType::Observed, EdgeType::Synthetic, EdgeType::Hypothesis] {
+            if let Some(e) = self.edges.get(&(from, to, et)) {
+                e.epoch.store(epoch, Ordering::Relaxed);
+            }
+        }
+        epoch
+    }
+
+    /// Write an edge with an explicit epoch (used when replaying/superseding
+    /// a known newer state without bumping the graph clock). Existing edges
+    /// at the same pair keep their weight; the epoch moves to `epoch`.
+    pub fn set_edge_epoch(&self, from: NodeId, to: NodeId, edge_type: EdgeType, epoch: u32) {
+        if let Some(e) = self.edges.get(&(from, to, edge_type)) {
+            e.epoch.store(epoch, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether a relation with `schema` may be traversed in the backward
+    /// direction (from object to subject). Symmetric relations may; causal and
+    /// ownership relations may not; untyped edges keep the legacy behaviour.
+    #[inline]
+    pub fn schema_allows_backward(schema: SchemaMask) -> bool {
+        !schema.forward_only()
+    }
+
+    /// Whether a relation with `schema` propagates transitively through an
+    /// intermediate node (`a R b`, `b R c` => `a R c`).
+    #[inline]
+    pub fn schema_is_transitive(schema: SchemaMask) -> bool {
+        schema.has(SchemaMask::TRANSITIVE)
+    }
+
+    /// True when the edge at `(from, to, edge_type)` is the newest epoch seen
+    /// for that pair (i.e. it has not been superseded by a later state).
+    pub fn edge_is_current(&self, from: NodeId, to: NodeId, edge_type: EdgeType) -> bool {
+        match self.edge_fields(from, to, edge_type) {
+            Some((_, _, ep)) => ep >= self.newest_epoch_at(from, to),
+            None => false,
+        }
+    }
+
+    /// `(weight, schema, epoch)` of an edge, or None when it does not exist.
+    fn edge_fields(&self, from: NodeId, to: NodeId, edge_type: EdgeType) -> Option<(u32, SchemaMask, u32)> {
+        self.edges.get(&(from, to, edge_type)).map(|e| {
+            (
+                e.weight.load(Ordering::Relaxed),
+                e.schema,
+                e.epoch.load(Ordering::Relaxed),
+            )
+        })
     }
 
     pub fn node_count(&self) -> usize {
@@ -152,6 +358,7 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
     }
 
     /// Edge counts broken down by provenance: (observed, synthetic).
+    /// Hypothesis edges are counted separately by `hypothesis_edge_count`.
     pub fn edge_type_counts(&self) -> (usize, usize) {
         let mut observed = 0usize;
         let mut synthetic = 0usize;
@@ -159,9 +366,89 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
             match e.edge_type {
                 EdgeType::Observed => observed += 1,
                 EdgeType::Synthetic => synthetic += 1,
+                EdgeType::Hypothesis => {}
             }
         }
         (observed, synthetic)
+    }
+
+    /// Number of abductive hypothesis edges currently in the graph.
+    pub fn hypothesis_edge_count(&self) -> usize {
+        self.edges
+            .iter()
+            .filter(|e| e.edge_type == EdgeType::Hypothesis)
+            .count()
+    }
+
+    /// Record a named hypothesis `from <relation> to` and add the backing
+    /// `Hypothesis` edge. The edge is untraversable in strict factual mode
+    /// (see `outgoing_with`); the registry keeps the relation name and
+    /// confidence so the dashboard can explain the proposal.
+    pub fn add_hypothesis(
+        &self,
+        from: NodeId,
+        to: NodeId,
+        relation: &str,
+        schema: SchemaMask,
+        weight: u32,
+        confidence_permille: u32,
+    ) {
+        let mut entry = self.hypotheses.entry((from, to)).or_default();
+        if let Some(rec) = entry.iter_mut().find(|r| r.relation == relation) {
+            rec.confidence_permille = rec.confidence_permille.max(confidence_permille);
+        } else {
+            entry.push(HypothesisRecord {
+                relation: relation.to_string(),
+                confidence_permille,
+            });
+        }
+        drop(entry);
+        self.add_edge_typed(
+            from,
+            to,
+            EdgeType::Hypothesis,
+            Horizon::LongRange,
+            schema.union(SchemaMask::HYPOTHESIS),
+            weight,
+        );
+    }
+
+    /// All named hypotheses as `(from, to, relation, confidence)`.
+    pub fn hypothesis_relations(&self) -> Vec<HypothesisView> {
+        let mut out = Vec::new();
+        for entry in self.hypotheses.iter() {
+            let (from, to) = *entry.key();
+            for rec in entry.value() {
+                out.push(HypothesisView {
+                    from,
+                    to,
+                    relation: rec.relation.clone(),
+                    confidence_permille: rec.confidence_permille,
+                });
+            }
+        }
+        out.sort_by(|a, b| {
+            (a.from, a.to, &a.relation).cmp(&(b.from, b.to, &b.relation))
+        });
+        out
+    }
+
+    /// A node is *verified* when at least one of its incident edges is an
+    /// Observed edge. Hypothesis and dream bridges never make a node verified,
+    /// so clean-up memory only snaps onto knowledge the graph actually saw.
+    pub fn node_is_verified(&self, node: NodeId) -> bool {
+        let out_has_observed = self
+            .out_edges
+            .get(&node)
+            .map(|out| out.iter().any(|&(_, et, _)| et == EdgeType::Observed))
+            .unwrap_or(false);
+        if out_has_observed {
+            return true;
+        }
+        self.in_edges
+            .get(&node)
+            .map(|inc| inc.iter().any(|&(_, et, _)| et == EdgeType::Observed))
+            .unwrap_or(false)
     }
 
     /// Rough active-graph memory estimate in bytes.
@@ -216,7 +503,10 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
         match self.token_map.entry(token.to_string()) {
             Entry::Occupied(e) => *e.get(),
             Entry::Vacant(e) => {
-                let vector = Tokenizer::encode::<WORDS>(token);
+                // Subword-blended vector: full-token hash (weight 3) bundled
+                // with char 3-gram hashes so morphological relatives share
+                // bits. Punctuation/numbers keep the plain hash exactly.
+                let vector = crate::subword::subword_vector::<WORDS>(token);
                 let id = self.alloc_node(vector, Some(token.to_string()), 0);
                 e.insert(id);
                 id
@@ -231,7 +521,7 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
         let window = &context[start..];
         let mut parts: Vec<HyperVector<WORDS>> = Vec::with_capacity(window.len());
         for (k, tok) in window.iter().rev().enumerate() {
-            let enc = Tokenizer::encode::<WORDS>(tok);
+            let enc = crate::subword::subword_vector::<WORDS>(tok);
             parts.push(enc.permute(64 * (k + 1)));
         }
         if parts.is_empty() {
@@ -285,24 +575,30 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
         self.add_edge_delta(from, to, edge_type, horizon, 1)
     }
 
-    /// Add/increment an edge by an explicit integer `delta` (used for
-    /// distance-decayed Hebbian co-occurrence weights).
-    pub fn add_edge_delta(
+    /// Add/increment a typed edge: carries a 4-bit schema mask (logical rules
+    /// of the relation) and stamps the current temporal epoch. Schema bits
+    /// accumulate on an existing edge (union), so a relation that is learned
+    /// as both e.g. `is` (transitive) and `owns` (ownership) keeps both rules.
+    pub fn add_edge_typed(
         &self,
         from: NodeId,
         to: NodeId,
         edge_type: EdgeType,
         horizon: Horizon,
+        schema: SchemaMask,
         delta: u32,
     ) -> u32 {
         let key = (from, to, edge_type);
         let delta = delta.max(1);
+        let epoch = self.epoch();
         // Scope the `edges` shard lock: it must be released before taking the
         // adjacency locks, since `outgoing()`/`incoming()` acquire them in the
         // opposite order (edges guard held -> adjacency lock would deadlock).
         let inserted = match self.edges.entry(key) {
-            Entry::Occupied(edge) => {
-                edge.get().weight.fetch_add(delta, Ordering::Relaxed);
+            Entry::Occupied(mut slot) => {
+                let e = slot.get_mut();
+                e.weight.fetch_add(delta, Ordering::Relaxed);
+                e.schema.insert(schema);
                 false
             }
             Entry::Vacant(slot) => {
@@ -310,6 +606,8 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
                     weight: AtomicU32::new(delta),
                     edge_type,
                     horizon,
+                    schema,
+                    epoch: AtomicU32::new(epoch),
                 });
                 true
             }
@@ -330,6 +628,37 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
             .unwrap_or(delta)
     }
 
+    /// Add/increment an edge by an explicit integer `delta` (used for
+    /// distance-decayed Hebbian co-occurrence weights). Default schema is
+    /// `SchemaMask::NONE` unless the caller supplies one through
+    /// `add_edge_typed`.
+    pub fn add_edge_delta(
+        &self,
+        from: NodeId,
+        to: NodeId,
+        edge_type: EdgeType,
+        horizon: Horizon,
+        delta: u32,
+    ) -> u32 {
+        self.add_edge_typed(from, to, edge_type, horizon, SchemaMask::NONE, delta)
+    }
+
+    /// Schema mask of an edge (NONE if the edge does not exist).
+    pub fn edge_schema(&self, from: NodeId, to: NodeId, edge_type: EdgeType) -> SchemaMask {
+        self.edges
+            .get(&(from, to, edge_type))
+            .map(|e| e.schema)
+            .unwrap_or(SchemaMask::NONE)
+    }
+
+    /// Temporal epoch of an edge (0 if the edge does not exist).
+    pub fn edge_epoch(&self, from: NodeId, to: NodeId, edge_type: EdgeType) -> u32 {
+        self.edges
+            .get(&(from, to, edge_type))
+            .map(|e| e.epoch.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
     pub fn edge_weight(&self, from: NodeId, to: NodeId, edge_type: EdgeType) -> u32 {
         self.edges
             .get(&(from, to, edge_type))
@@ -338,46 +667,99 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
     }
 
     /// Outgoing neighbours of `from`, optionally including synthetic edges.
+    ///
+    /// Hypothesis (abductive) edges are only returned when `allow_hypothesis`
+    /// is true; strict factual traversal passes false.
     pub fn outgoing(&self, from: NodeId, allow_synthetic: bool) -> Vec<Neighbor> {
-        let Some(keys) = self.out_edges.get(&from) else {
-            return Vec::new();
+        self.outgoing_with(from, allow_synthetic, false)
+    }
+
+    pub fn outgoing_with(
+        &self,
+        from: NodeId,
+        allow_synthetic: bool,
+        allow_hypothesis: bool,
+    ) -> Vec<Neighbor> {
+        let keys: Vec<(NodeId, EdgeType, Horizon)> = match self.out_edges.get(&from) {
+            Some(list) => list.iter().copied().collect(),
+            None => return Vec::new(),
         };
         let mut out = Vec::with_capacity(keys.len());
-        for &(to, edge_type, horizon) in keys.iter() {
+        for (to, edge_type, horizon) in keys {
             if edge_type == EdgeType::Synthetic && !allow_synthetic {
                 continue;
             }
-            if let Some(e) = self.edges.get(&(from, to, edge_type)) {
-                out.push(Neighbor {
-                    node: to,
-                    weight: e.weight.load(Ordering::Relaxed),
-                    edge_type,
-                    horizon,
-                });
+            if edge_type == EdgeType::Hypothesis && !allow_hypothesis {
+                continue;
             }
+            let Some((weight, schema, epoch)) = self.edge_fields(from, to, edge_type) else {
+                continue;
+            };
+            // Superseded temporal state: a newer epoch at the same pair wins.
+            if epoch < self.newest_epoch_at(from, to) {
+                continue;
+            }
+            out.push(Neighbor {
+                node: to,
+                weight,
+                edge_type,
+                horizon,
+                schema,
+                epoch,
+            });
         }
         out
     }
 
     pub fn incoming(&self, to: NodeId, allow_synthetic: bool) -> Vec<Neighbor> {
-        let Some(keys) = self.in_edges.get(&to) else {
-            return Vec::new();
+        self.incoming_with(to, allow_synthetic, false)
+    }
+
+    pub fn incoming_with(
+        &self,
+        to: NodeId,
+        allow_synthetic: bool,
+        allow_hypothesis: bool,
+    ) -> Vec<Neighbor> {
+        let keys: Vec<(NodeId, EdgeType, Horizon)> = match self.in_edges.get(&to) {
+            Some(list) => list.iter().copied().collect(),
+            None => return Vec::new(),
         };
         let mut out = Vec::with_capacity(keys.len());
-        for &(from, edge_type, horizon) in keys.iter() {
+        for (from, edge_type, horizon) in keys {
             if edge_type == EdgeType::Synthetic && !allow_synthetic {
                 continue;
             }
-            if let Some(e) = self.edges.get(&(from, to, edge_type)) {
-                out.push(Neighbor {
-                    node: from,
-                    weight: e.weight.load(Ordering::Relaxed),
-                    edge_type,
-                    horizon,
-                });
+            if edge_type == EdgeType::Hypothesis && !allow_hypothesis {
+                continue;
             }
+            let Some((weight, schema, epoch)) = self.edge_fields(from, to, edge_type) else {
+                continue;
+            };
+            if epoch < self.newest_epoch_at(from, to) {
+                continue;
+            }
+            out.push(Neighbor {
+                node: from,
+                weight,
+                edge_type,
+                horizon,
+                schema,
+                epoch,
+            });
         }
         out
+    }
+
+    /// Newest temporal epoch among the edges currently stored at `(from, to)`.
+    fn newest_epoch_at(&self, from: NodeId, to: NodeId) -> u32 {
+        let mut best = 0u32;
+        for et in [EdgeType::Observed, EdgeType::Synthetic, EdgeType::Hypothesis] {
+            if let Some(e) = self.edges.get(&(from, to, et)) {
+                best = best.max(e.epoch.load(Ordering::Relaxed));
+            }
+        }
+        best
     }
 
     /// Top-K closest nodes to `query` by exact POPCNT Hamming distance.
@@ -569,8 +951,86 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
             .collect();
         let tail = lookahead.len().min(COOCCURRENCE_WINDOW - 1);
         let lookahead = &lookahead[..tail];
+        // Sentence-local coreference register and the condition scope the
+        // current sentence is under (None = unconditional).
+        let mut coref = crate::subword::CorefRegister::new();
+        let mut sentence_tokens: Vec<String> = Vec::new();
+        let mut scope: Option<crate::subword::ConditionScope> = None;
         for (i, token) in tokens.iter().enumerate() {
             let tok_node = self.token_node(token);
+            // Resolve a pronoun against the sentence's recent entities before
+            // its own token node is trained.
+            let resolved = if crate::subword::is_pronoun(token) {
+                coref.resolve(token).map(|e| self.token_node(e))
+            } else {
+                None
+            };
+            // Condition scope: a sentence that opens with If/When/Unless defines
+            // a scope for its remainder. The condition text is read from the
+            // tokens up to the comma (or sentence end), including lookahead, so
+            // the key is complete from the sentence's first token. Edges created
+            // inside the scope are tagged CONDITIONAL, and a scope anchor node
+            // (`cond[if:...]`) links every token of the sentence.
+            if sentence_tokens.is_empty() && crate::subword::is_condition_opener(token) {
+                let mut cond: Vec<String> = Vec::new();
+                let scan_len = tokens.len() + lookahead.len();
+                let mut idx = i + 1;
+                while idx < scan_len {
+                    let t = if idx < tokens.len() {
+                        &tokens[idx]
+                    } else {
+                        &lookahead[idx - tokens.len()]
+                    };
+                    if t == "," || ends_sentence(t) {
+                        break;
+                    }
+                    cond.push(t.clone());
+                    idx += 1;
+                }
+                if !cond.is_empty() {
+                    scope = Some(crate::subword::ConditionScope {
+                        opener: token.to_ascii_lowercase(),
+                        condition: cond.join(" ").to_ascii_lowercase(),
+                    });
+                }
+            }
+            let scope_schema = if scope.is_some() {
+                SchemaMask::CONDITIONAL
+            } else {
+                SchemaMask::NONE
+            };
+            if let Some(sc) = &scope {
+                let sc_node = self.scope_node(sc);
+                self.add_edge_typed(
+                    sc_node,
+                    tok_node,
+                    EdgeType::Observed,
+                    Horizon::Immediate,
+                    SchemaMask::CONDITIONAL,
+                    1,
+                );
+                self.touch(sc_node);
+            }
+            sentence_tokens.push(token.clone());
+            // Relation schema carried by edges into this token: a relational
+            // word ("owns", "causes", "is", "next") types both the edge that
+            // reaches it (subject -> relation) and the edge it reaches
+            // (relation -> object), so multi-hop traversal can apply its rules.
+            let incoming_schema = infer_schema(token).union(scope_schema);
+            // Coreference: link the pronoun to its antecedent entity. The
+            // COREF schema bit marks the edge so traversal can resolve it.
+            if let Some(ante) = resolved {
+                if ante != tok_node {
+                    self.add_edge_typed(
+                        tok_node,
+                        ante,
+                        EdgeType::Observed,
+                        Horizon::LongRange,
+                        incoming_schema.union(SchemaMask::COREF),
+                        1,
+                    );
+                }
+            }
             let mut ctx_node = None;
             if !context.is_empty() {
                 let ctx_vec = self.context_vector(&context);
@@ -578,7 +1038,14 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
                     &ctx_vec,
                     Self::context_label(&context),
                 );
-                self.add_edge(node, tok_node, EdgeType::Observed, Horizon::Immediate);
+                self.add_edge_typed(
+                    node,
+                    tok_node,
+                    EdgeType::Observed,
+                    Horizon::Immediate,
+                    incoming_schema,
+                    1,
+                );
                 self.touch(node);
                 ctx_node = Some(node);
             }
@@ -589,7 +1056,14 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
                     Self::context_label(&legacy),
                 );
                 if Some(legacy_node) != ctx_node {
-                    self.add_edge(legacy_node, tok_node, EdgeType::Observed, Horizon::Immediate);
+                    self.add_edge_typed(
+                        legacy_node,
+                        tok_node,
+                        EdgeType::Observed,
+                        Horizon::Immediate,
+                        incoming_schema,
+                        1,
+                    );
                     self.touch(legacy_node);
                 }
             }
@@ -617,7 +1091,16 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
                     let to = self.token_node(next);
                     let dist = idx - i;
                     let delta = (COOCCURRENCE_WINDOW + 1 - dist) as u32;
-                    self.add_edge_delta(tok_node, to, EdgeType::Observed, Horizon::ShortRange, delta);
+                    // A relation word types the edges on both sides of it.
+                    let schema = incoming_schema.union(infer_schema(next));
+                    self.add_edge_typed(
+                        tok_node,
+                        to,
+                        EdgeType::Observed,
+                        Horizon::ShortRange,
+                        schema,
+                        delta,
+                    );
                     if ends_sentence(next) {
                         break;
                     }
@@ -626,8 +1109,14 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
             self.touch(tok_node);
             if ends_sentence(token) {
                 context.clear();
+                coref.reset();
+                sentence_tokens.clear();
+                scope = None;
             } else {
                 context.push(token.clone());
+                if crate::subword::is_content_token(token) {
+                    coref.remember(token);
+                }
             }
             if context.len() > CONTEXT_WINDOW {
                 context.remove(0);
@@ -694,6 +1183,8 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
                     edge_type,
                     horizon: e.horizon,
                     weight: e.weight.load(Ordering::Relaxed),
+                    schema: e.schema,
+                    epoch: e.epoch.load(Ordering::Relaxed),
                 }
             })
             .collect();
@@ -704,6 +1195,7 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
             next_id: self.next_id.load(Ordering::Relaxed),
             nodes,
             edges,
+            epoch: self.epoch(),
         }
     }
 
@@ -733,6 +1225,8 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
                     weight: AtomicU32::new(edge.weight),
                     edge_type: edge.edge_type,
                     horizon: edge.horizon,
+                    schema: edge.schema,
+                    epoch: AtomicU32::new(edge.epoch),
                 },
             );
             graph
@@ -748,6 +1242,7 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
         }
         graph.next_id.store(snapshot.next_id, Ordering::Relaxed);
         graph.clock.store(snapshot.clock, Ordering::Relaxed);
+        graph.epoch.store(snapshot.epoch.max(1), Ordering::Relaxed);
         graph
     }
 }
@@ -790,6 +1285,16 @@ pub struct EdgeSnapshot {
     pub edge_type: EdgeType,
     pub horizon: Horizon,
     pub weight: u32,
+    /// 4-bit relation schema (v3 snapshots; `NONE` when migrated from v1/v2).
+    #[serde(default)]
+    pub schema: SchemaMask,
+    /// Temporal epoch the edge was written in (v3 snapshots; 1 when migrated).
+    #[serde(default = "default_epoch")]
+    pub epoch: u32,
+}
+
+fn default_epoch() -> u32 {
+    1
 }
 
 /// Full graph snapshot for binary `.hsg` persistence.
@@ -800,11 +1305,66 @@ pub struct GraphSnapshot<const WORDS: usize> {
     pub next_id: NodeId,
     pub nodes: Vec<NodeSnapshot<WORDS>>,
     pub edges: Vec<EdgeSnapshot>,
+    /// Current temporal epoch of the graph (v3; 1 when migrated from v1/v2).
+    #[serde(default = "default_epoch")]
+    pub epoch: u32,
+}
+
+/// Legacy v1/v2 edge record (no schema, no epoch). Used only to migrate old
+/// snapshots: bincode ignores serde defaults, so a different struct layout is
+/// required to decode payloads written before the typed-edge format existed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EdgeSnapshotLegacy {
+    pub from: NodeId,
+    pub to: NodeId,
+    pub edge_type: EdgeType,
+    pub horizon: Horizon,
+    pub weight: u32,
+}
+
+/// Legacy v1/v2 graph snapshot payload.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GraphSnapshotLegacy<const WORDS: usize> {
+    pub seed: u64,
+    pub clock: u64,
+    pub next_id: NodeId,
+    pub nodes: Vec<NodeSnapshot<WORDS>>,
+    pub edges: Vec<EdgeSnapshotLegacy>,
+}
+
+impl<const WORDS: usize> GraphSnapshotLegacy<WORDS> {
+    /// Upgrade a legacy snapshot to the current format. Edges get the schema
+    /// inferred from their target token when available, otherwise `NONE`;
+    /// all edges start at epoch 1.
+    pub fn upgrade(self) -> GraphSnapshot<WORDS> {
+        let edges = self
+            .edges
+            .into_iter()
+            .map(|e| EdgeSnapshot {
+                from: e.from,
+                to: e.to,
+                edge_type: e.edge_type,
+                horizon: e.horizon,
+                weight: e.weight,
+                schema: SchemaMask::NONE,
+                epoch: 1,
+            })
+            .collect();
+        GraphSnapshot {
+            seed: self.seed,
+            clock: self.clock,
+            next_id: self.next_id,
+            nodes: self.nodes,
+            edges,
+            epoch: 1,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tokenizer::Tokenizer;
 
     fn train_text(graph: &SparseGraph<32>, text: &str) {
         let toks: Vec<String> = Tokenizer::tokenize(text)

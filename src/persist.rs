@@ -3,19 +3,27 @@
 //!
 //! The `.hsg` format:
 //!   magic  : b"HSG1"        (4 bytes)
-//!   version: u32 LE         (1 / 2)
+//!   version: u32 LE         (1 / 2 / 3)
 //!   header : bincode(SnapshotHeader)  (v1: words, seed, label;
-//!                                      v2: + nodes, edges)
-//!   payload: bincode(GraphSnapshot<WORDS>)
+//!                                      v2: + nodes, edges;
+//!                                      v3: + epoch)
+//!   payload: bincode(GraphSnapshot<WORDS>)   (v3: edges carry schema + epoch)
+//!
+//! Older versions migrate on load: v1/v2 payloads decode through
+//! `GraphSnapshotLegacy` and are upgraded to v3 (edges get `SchemaMask::NONE`
+//! and epoch 1, the graph epoch becomes 1). v1 and v2 remain readable.
 
-use crate::graph::{GraphSnapshot, SparseGraph};
+use crate::graph::{GraphSnapshot, GraphSnapshotLegacy, SparseGraph};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
 
 pub const HSG_MAGIC: &[u8; 4] = b"HSG1";
-pub const HSG_VERSION: u32 = 2;
+pub const HSG_VERSION: u32 = 3;
+/// Version 2 header carried node/edge counts but no epoch and its payload had
+/// untyped edges.
+pub const HSG_VERSION_V2: u32 = 2;
 /// Version 1 header had no node/edge counts; those files still load.
 pub const HSG_VERSION_LEGACY: u32 = 1;
 
@@ -62,6 +70,9 @@ pub struct SnapshotHeader {
     pub nodes: Option<u64>,
     /// Edge count at save time (`None` in legacy v1 headers).
     pub edges: Option<u64>,
+    /// Temporal epoch at save time (v3; `None` in v1/v2 headers).
+    #[serde(default)]
+    pub epoch: Option<u32>,
 }
 
 /// Version-1 header (no counts). Deserialized only to upgrade old files.
@@ -72,6 +83,16 @@ struct SnapshotHeaderV1 {
     label: String,
 }
 
+/// Version-2 header (counts, no epoch).
+#[derive(Deserialize)]
+struct SnapshotHeaderV2 {
+    words: u32,
+    seed: u64,
+    label: String,
+    nodes: Option<u64>,
+    edges: Option<u64>,
+}
+
 impl SnapshotHeader {
     fn from_v1(v1: SnapshotHeaderV1) -> Self {
         Self {
@@ -80,13 +101,25 @@ impl SnapshotHeader {
             label: v1.label,
             nodes: None,
             edges: None,
+            epoch: None,
+        }
+    }
+
+    fn from_v2(v2: SnapshotHeaderV2) -> Self {
+        Self {
+            words: v2.words,
+            seed: v2.seed,
+            label: v2.label,
+            nodes: v2.nodes,
+            edges: v2.edges,
+            epoch: None,
         }
     }
 }
 
 /// True for a known header version (current or legacy).
 fn supported_version(v: u32) -> bool {
-    v == HSG_VERSION || v == HSG_VERSION_LEGACY
+    v == HSG_VERSION || v == HSG_VERSION_V2 || v == HSG_VERSION_LEGACY
 }
 
 /// Save a graph to `path` as a binary `.hsg` snapshot (atomic via tmp+rename).
@@ -102,6 +135,7 @@ pub fn save_hsg<const WORDS: usize>(
         label: label.to_string(),
         nodes: Some(snapshot.nodes.len() as u64),
         edges: Some(snapshot.edges.len() as u64),
+        epoch: Some(snapshot.epoch),
     };
     let header_bytes = bincode::serialize(&header).map_err(|e| PersistError::Encode(e.to_string()))?;
     let payload = bincode::serialize(&snapshot).map_err(|e| PersistError::Encode(e.to_string()))?;
@@ -126,6 +160,10 @@ pub fn save_hsg<const WORDS: usize>(
 }
 
 /// Load a graph from a binary `.hsg` snapshot.
+///
+/// v3 payloads decode directly. v1/v2 payloads decode through the legacy
+/// struct and are upgraded (untyped edges, epoch 1); loading an old model is
+/// therefore lossless for nodes/edges/weights.
 pub fn load_hsg<const WORDS: usize>(path: &Path) -> Result<(SparseGraph<WORDS>, SnapshotHeader), PersistError> {
     let mut file = File::open(path)?;
     let mut buf = Vec::new();
@@ -141,26 +179,39 @@ pub fn load_hsg<const WORDS: usize>(path: &Path) -> Result<(SparseGraph<WORDS>, 
     if buf.len() < 12 + header_len {
         return Err(PersistError::Decode("truncated header".into()));
     }
-    let header = decode_header(&buf[12..12 + header_len], version)?;
+    let mut header = decode_header(&buf[12..12 + header_len], version)?;
     if header.words as usize != WORDS {
         return Err(PersistError::BadWidth {
             found: header.words as usize * 64,
             expected: WORDS * 64,
         });
     }
-    let snapshot: GraphSnapshot<WORDS> = bincode::deserialize(&buf[12 + header_len..])
-        .map_err(|e| PersistError::Decode(e.to_string()))?;
+    let payload = &buf[12 + header_len..];
+    let snapshot: GraphSnapshot<WORDS> = if version == HSG_VERSION {
+        bincode::deserialize(payload).map_err(|e| PersistError::Decode(e.to_string()))?
+    } else {
+        let legacy: GraphSnapshotLegacy<WORDS> =
+            bincode::deserialize(payload).map_err(|e| PersistError::Decode(e.to_string()))?;
+        let upgraded = legacy.upgrade();
+        if header.epoch.is_none() {
+            header.epoch = Some(1);
+        }
+        upgraded
+    };
     Ok((SparseGraph::from_snapshot(snapshot), header))
 }
 
-/// Decode a header payload for a known version, upgrading legacy v1 headers.
+/// Decode a header payload for a known version, upgrading legacy headers.
 fn decode_header(bytes: &[u8], version: u32) -> Result<SnapshotHeader, PersistError> {
-    if version == HSG_VERSION_LEGACY {
-        bincode::deserialize::<SnapshotHeaderV1>(bytes)
+    match version {
+        HSG_VERSION_LEGACY => bincode::deserialize::<SnapshotHeaderV1>(bytes)
             .map(SnapshotHeader::from_v1)
-            .map_err(|e| PersistError::Decode(e.to_string()))
-    } else {
-        bincode::deserialize::<SnapshotHeader>(bytes).map_err(|e| PersistError::Decode(e.to_string()))
+            .map_err(|e| PersistError::Decode(e.to_string())),
+        HSG_VERSION_V2 => bincode::deserialize::<SnapshotHeaderV2>(bytes)
+            .map(SnapshotHeader::from_v2)
+            .map_err(|e| PersistError::Decode(e.to_string())),
+        _ => bincode::deserialize::<SnapshotHeader>(bytes)
+            .map_err(|e| PersistError::Decode(e.to_string())),
     }
 }
 
@@ -321,6 +372,8 @@ mod tests {
             edge_type: EdgeType::Observed,
             horizon: Horizon::ShortRange,
             weight: 5,
+            schema: crate::graph::SchemaMask::NONE,
+            epoch: 1,
         }];
         assert_eq!(store.spill_edges(&edges).unwrap(), 1);
         let all = store.read_all().unwrap();

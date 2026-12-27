@@ -5,6 +5,7 @@
 
 pub mod analogy;
 pub mod consolidate;
+pub mod discourse;
 pub mod dream;
 pub mod graph;
 pub mod hypervector;
@@ -17,6 +18,7 @@ pub mod reason;
 pub mod server;
 pub mod standing;
 pub mod starter;
+pub mod subword;
 pub mod symbolic;
 pub mod tokenizer;
 pub mod web;

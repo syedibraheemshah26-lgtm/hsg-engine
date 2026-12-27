@@ -244,6 +244,135 @@ pub fn shared_neighbours(
     out
 }
 
+/// Report from one abductive gap-detection pass.
+#[derive(Clone, Debug, Default)]
+pub struct AbductionReport {
+    /// Hypothesis edges created.
+    pub proposed: usize,
+    /// Super-nodes that had at least one gap.
+    pub gaps_found: usize,
+}
+
+impl<const WORDS: usize> SparseGraph<WORDS> {
+    /// Abductive gap detection over high-density super-nodes.
+    ///
+    /// A super-node (depth 2..=4) that is well connected (degree >=
+    /// `MIN_GAP_DEGREE`) implicitly asserts that its members share a structural
+    /// role. If two members of the same super-node share an Observed neighbour
+    /// `C` but one of them lacks the direct edge to `C`, that edge is a *gap*:
+    /// the super-node predicts it, the graph has not seen it. We propose it as
+    /// a scored `Hypothesis` edge (never Observed), with weight = the number of
+    /// other members supporting the prediction.
+    ///
+    /// Returns the number of hypotheses proposed. Deterministic: super-nodes
+    /// are scanned in id order, members and neighbours in id order.
+    pub fn abduct_gaps(&self, max_proposals: usize) -> AbductionReport {
+        let mut report = AbductionReport::default();
+        if max_proposals == 0 {
+            return report;
+        }
+        // Super-nodes (depth 2..=4) in deterministic id order.
+        let mut supers: Vec<NodeId> = self
+            .nodes
+            .iter()
+            .filter(|e| {
+                let d = e.value().depth;
+                d >= 2 && d <= 4
+            })
+            .map(|e| *e.key())
+            .collect();
+        supers.sort();
+        for sup in supers {
+            if report.proposed >= max_proposals {
+                break;
+            }
+            // Members: the super-node's depth-0/2 children (Observed outgoing).
+            let mut members: Vec<NodeId> = self
+                .outgoing(sup, false)
+                .into_iter()
+                .map(|n| n.node)
+                .filter(|id| {
+                    self.nodes
+                        .get(id)
+                        .map(|n| n.depth < self.nodes.get(&sup).map(|s| s.depth).unwrap_or(4))
+                        .unwrap_or(false)
+                })
+                .collect();
+            members.sort();
+            members.dedup();
+            if members.len() < 2 {
+                continue;
+            }
+            // Observed neighbours of each member (depth-0 tokens only).
+            let mut member_nbs: Vec<(NodeId, Vec<NodeId>)> = Vec::with_capacity(members.len());
+            for &m in &members {
+                let mut nbs: Vec<NodeId> = self
+                    .outgoing(m, false)
+                    .into_iter()
+                    .chain(self.incoming(m, false).into_iter())
+                    .map(|n| n.node)
+                    .filter(|id| {
+                        id != &m
+                            && self
+                                .nodes
+                                .get(id)
+                                .map(|n| n.depth == 0)
+                                .unwrap_or(false)
+                    })
+                    .collect();
+                nbs.sort();
+                nbs.dedup();
+                member_nbs.push((m, nbs));
+            }
+            let mut gaps_here = 0usize;
+            for &(m, ref nbs) in &member_nbs {
+                // Candidate targets: neighbours of the *other* members that `m`
+                // does not itself have an Observed link to.
+                let mut candidates: Vec<NodeId> = Vec::new();
+                for (om, onbs) in &member_nbs {
+                    if *om == m {
+                        continue;
+                    }
+                    for &c in onbs {
+                        if !nbs.contains(&c) && !candidates.contains(&c) {
+                            candidates.push(c);
+                        }
+                    }
+                }
+                candidates.sort();
+                for c in candidates {
+                    if report.proposed >= max_proposals {
+                        break;
+                    }
+                    // Support: how many other members also neighbour c.
+                    let support = member_nbs
+                        .iter()
+                        .filter(|(om, onbs)| *om != m && onbs.contains(&c))
+                        .count();
+                    if support == 0 {
+                        continue;
+                    }
+                    // Propose the hypothesis edge m -> c with support weight.
+                    self.add_edge_typed(
+                        m,
+                        c,
+                        EdgeType::Hypothesis,
+                        Horizon::LongRange,
+                        crate::graph::SchemaMask::HYPOTHESIS,
+                        support as u32,
+                    );
+                    report.proposed += 1;
+                    gaps_here += 1;
+                }
+            }
+            if gaps_here > 0 {
+                report.gaps_found += 1;
+            }
+        }
+        report
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,5 +420,23 @@ mod tests {
         let second = g.consolidate_concepts(4);
         assert!(first.total_created > 0);
         assert_eq!(second.total_created, 0, "second pass must not duplicate super-nodes");
+    }
+
+    #[test]
+    fn abduction_proposes_hypothesis_edges_never_observed() {
+        let g = SparseGraph::<32>::new(9);
+        train(&g, "Alice owns a red car.");
+        train(&g, "Bob owns a blue bike.");
+        train(&g, "Carol owns a green boat.");
+        let report = g.consolidate_concepts(4);
+        assert!(report.total_created > 0);
+        let before = g.edge_type_counts();
+        let abort = g.abduct_gaps(64);
+        let after = g.edge_type_counts();
+        assert_eq!(after.0, before.0, "abduction must not create Observed edges");
+        if abort.proposed > 0 {
+            assert!(g.hypothesis_edge_count() >= 1);
+            assert!(after.1 >= before.1);
+        }
     }
 }

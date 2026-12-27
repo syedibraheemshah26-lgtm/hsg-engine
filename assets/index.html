@@ -240,6 +240,12 @@
       </div>
       <div class="out" id="analogyOut" style="margin-top:9px">-</div>
       <div class="row" style="margin-top:10px">
+        <button id="btnAnalogyIndex" title="Transfer the closest stored transformation vector">Holographic analogy</button>
+        <button id="btnGenerate" title="Fill a learned syntax frame with fresh concepts">Generate sentence</button>
+        <button id="btnAbduct" title="Propose Hypothesis edges for gaps implied by super-nodes">Abduct gaps</button>
+      </div>
+      <div class="out" id="m9Out" style="margin-top:9px">-</div>
+      <div class="row" style="margin-top:10px">
         <button id="btnConsolidate">Consolidate concepts</button>
         <button id="btnDream">Dream cycle</button>
         <button id="btnPrune" class="danger">Prune 50%</button>
@@ -526,6 +532,28 @@ $('btnAnalogy').onclick = async () => {
     const d = await api.post('/api/analogy', { a: $('anaA').value.trim(), b: $('anaB').value.trim(), c: $('anaC').value.trim() });
     $('analogyOut').textContent = d.answer ? `${d.answer}  (confidence ${(d.confidence_permille/10).toFixed(1)}%)` : 'no candidate';
   } catch (err) { $('analogyOut').textContent = '⚠ ' + err.message; }
+};
+$('btnAnalogyIndex').onclick = async () => {
+  try {
+    const source = $('anaA').value.trim() || $('anaC').value.trim();
+    const d = await api.post('/api/analogy/index', { source });
+    $('m9Out').textContent = d.answer
+      ? `${source} -> ${d.answer}  (${d.provenance}, confidence ${(d.confidence_permille/10).toFixed(1)}%, basis ${d.basis.a}:${d.basis.b})`
+      : `no transformation for "${source}" (${d.transforms} stored)`;
+  } catch (err) { $('m9Out').textContent = '? ' + err.message; }
+};
+$('btnGenerate').onclick = async () => {
+  try {
+    const d = await api.post('/api/generate', { seed: 0 });
+    $('m9Out').textContent = d.sentence ? d.sentence : `no frames yet (${d.frames} frames, ${d.triples} triples)`;
+  } catch (err) { $('m9Out').textContent = '? ' + err.message; }
+};
+$('btnAbduct').onclick = async () => {
+  try {
+    const d = await api.post('/api/abduct', { max_proposals: 64 });
+    $('m9Out').textContent = `${d.proposed} hypothesis edge(s) from ${d.gaps_found} super-node(s); ${d.hypothesis_edges} hypothesis edges total`;
+    refreshStatus();
+  } catch (err) { $('m9Out').textContent = '? ' + err.message; }
 };
 $('btnConsolidate').onclick = async () => {
   try { const d = await api.post('/api/consolidate', {}); $('opsOut').textContent = `created ${d.created} concept nodes`; refreshStatus(); }

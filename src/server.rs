@@ -20,7 +20,8 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use crate::analogy::solve_analogy;
+use crate::analogy::{solve_analogy, AnalogyIndex};
+use crate::discourse::{extract_discourse, generate as generate_discourse};
 use crate::dream::DreamConfig;
 use crate::graph::EdgeType;
 use crate::ingest::{ingest_text, IngestConfig};
@@ -264,6 +265,28 @@ struct PruneRequest {
 }
 
 #[derive(Deserialize)]
+struct AnalogyIndexRequest {
+    #[serde(default)]
+    max_triples: Option<usize>,
+    #[serde(default)]
+    source: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GenerateRequest {
+    #[serde(default)]
+    seed: Option<usize>,
+    #[serde(default)]
+    max_triples: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct AbductRequest {
+    #[serde(default)]
+    max_proposals: Option<usize>,
+}
+
+#[derive(Deserialize)]
 struct DreamRequest {
     #[serde(default = "default_max_bridges")]
     max_bridges: usize,
@@ -337,6 +360,9 @@ pub fn router<const WORDS: usize>(state: Arc<AppState<WORDS>>) -> Router {
         .route("/api/train", post(train))
         .route("/api/think", post(think))
         .route("/api/analogy", post(analogy))
+        .route("/api/analogy/index", post(analogy_index))
+        .route("/api/generate", post(generate))
+        .route("/api/abduct", post(abduct))
         .route("/api/consolidate", post(consolidate))
         .route("/api/dream", post(dream))
         .route("/api/prune", post(prune))
@@ -532,6 +558,62 @@ async fn analogy<const WORDS: usize>(
         "answer": r.answer,
         "distance": r.distance,
         "confidence_permille": r.confidence_permille,
+    }))
+}
+
+async fn analogy_index<const WORDS: usize>(
+    State(state): State<Arc<AppState<WORDS>>>,
+    Json(req): Json<AnalogyIndexRequest>,
+) -> Json<serde_json::Value> {
+    bump(&state);
+    let engine = state.engine();
+    let idx = AnalogyIndex::<WORDS>::from_graph(&engine.graph, req.max_triples.unwrap_or(64));
+    let source = req.source.unwrap_or_default();
+    match idx.predict(&engine.graph, &source) {
+        Some(p) => Json(serde_json::json!({
+            "answer": p.answer,
+            "distance": p.distance,
+            "confidence_permille": p.confidence_permille,
+            "provenance": "INFERRED_ANALOGY",
+            "basis": { "a": p.basis.0, "b": p.basis.1 },
+            "transforms": idx.len(),
+        })),
+        None => Json(serde_json::json!({
+            "answer": serde_json::Value::Null,
+            "provenance": "NONE",
+            "transforms": idx.len(),
+        })),
+    }
+}
+
+async fn generate<const WORDS: usize>(
+    State(state): State<Arc<AppState<WORDS>>>,
+    Json(req): Json<GenerateRequest>,
+) -> Json<serde_json::Value> {
+    bump(&state);
+    let engine = state.engine();
+    let model = extract_discourse(&engine.graph, req.max_triples.unwrap_or(64));
+    let seed = req.seed.unwrap_or(0);
+    let sentence = generate_discourse(&model, seed);
+    Json(serde_json::json!({
+        "sentence": sentence,
+        "frames": model.frames.len(),
+        "triples": model.triples.len(),
+        "seed": seed,
+    }))
+}
+
+async fn abduct<const WORDS: usize>(
+    State(state): State<Arc<AppState<WORDS>>>,
+    Json(req): Json<AbductRequest>,
+) -> Json<serde_json::Value> {
+    bump(&state);
+    let engine = state.engine();
+    let report = engine.graph.abduct_gaps(req.max_proposals.unwrap_or(64));
+    Json(serde_json::json!({
+        "proposed": report.proposed,
+        "gaps_found": report.gaps_found,
+        "hypothesis_edges": engine.graph.hypothesis_edge_count(),
     }))
 }
 

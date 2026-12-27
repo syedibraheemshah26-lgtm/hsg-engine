@@ -179,6 +179,31 @@ async fn m8_t4_model_list_reports_counts_and_marks_empty_models() {
     assert_eq!(trained["edges"], status["edges"]);
 }
 
+/// Build a pre-v3 (legacy, untyped-edge) snapshot payload for `g`, matching
+/// the shape a v1/v2 `.hsg` file actually carried on disk.
+fn legacy_snapshot(
+    g: &hsg_engine::graph::SparseGraph<32>,
+) -> hsg_engine::graph::GraphSnapshotLegacy<32> {
+    let cur = g.to_snapshot();
+    hsg_engine::graph::GraphSnapshotLegacy {
+        seed: cur.seed,
+        clock: cur.clock,
+        next_id: cur.next_id,
+        nodes: cur.nodes,
+        edges: cur
+            .edges
+            .into_iter()
+            .map(|e| hsg_engine::graph::EdgeSnapshotLegacy {
+                from: e.from,
+                to: e.to,
+                edge_type: e.edge_type,
+                horizon: e.horizon,
+                weight: e.weight,
+            })
+            .collect(),
+    }
+}
+
 #[test]
 fn m8_t5_legacy_v1_snapshot_still_loads() {
     use serde::Serialize;
@@ -192,7 +217,7 @@ fn m8_t5_legacy_v1_snapshot_still_loads() {
 
     let g = hsg_engine::graph::SparseGraph::<32>::new(0x4D38_0005);
     ingest_text(&g, "Alice owns a red car.", &IngestConfig::default());
-    let snapshot = g.to_snapshot();
+    let snapshot = legacy_snapshot(&g);
     let header = V1Header { words: 32, seed: snapshot.seed, label: "legacy".into() };
     let header_bytes = bincode::serialize(&header).unwrap();
     let payload = bincode::serialize(&snapshot).unwrap();
@@ -297,7 +322,7 @@ async fn m8_t11_model_list_counts_legacy_v1_files_too() {
     let dir = tmp_dir("legacy");
     let g = hsg_engine::graph::SparseGraph::<32>::new(0x4D38_0011);
     ingest_text(&g, "Alice owns a red car. Bob owns a blue bike.", &IngestConfig::default());
-    let snapshot = g.to_snapshot();
+    let snapshot = legacy_snapshot(&g);
     let header = V1Header { words: 32, seed: snapshot.seed, label: "legacy".into() };
     let header_bytes = bincode::serialize(&header).unwrap();
     let payload = bincode::serialize(&snapshot).unwrap();

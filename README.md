@@ -60,9 +60,39 @@ matrix multiplication and backpropagation with:
     learned associations, recall on the model's own learned prompts, a coarse
     stage (empty / starter / small / medium / large / very large), and a
     clearly-labelled *simulated* dense-model equivalent (assumption printed).
+- Milestone 9 (representation, meaning, generation, abduction):
+  - **8192-bit vectors**: `BitWidth::Bits8192`, `WORDS = 128` is the default
+    width (`--bits 8192`); 1024/2048/4096 legacy widths still load.
+  - **Typed relation schemas + temporal epoch**: edges carry a `SchemaMask`
+    (`TRANSITIVE`, `SYMMETRIC`, `OWNERSHIP`, `CAUSAL`, `HYPOTHESIS`, `COREF`,
+    `CONDITIONAL`) and an epoch; `forward_only()` constrains traversal of
+    causal/ownership edges.
+  - **Hop-by-hop clean-up memory**: `WorkingMemory::cleanup` snaps the register
+    to the nearest *verified* node vector each hop so repeated XOR binds do not
+    drift.
+  - **Subword n-gram blending** (`src/subword.rs`): token vectors bundle the
+    full-token hash with char 3-grams so morphological relatives share bits.
+  - **Coreference register + condition-keyed subgraphs**: pronouns resolve to
+    the same sentence's recent entities (`COREF` edges); an `If`/`When`/`Unless`
+    sentence creates a `cond[if:...]` anchor and tags its edges `CONDITIONAL`.
+  - **Analogical invention** (`src/analogy.rs`): `extract_triples`,
+    `map_structures`, `invent` propose missing relations as scored
+    `Hypothesis` edges; the **holographic analogy index** stores transformation
+    vectors `T = A XOR B` and answers `a : ?` by transfer (tagged
+    `INFERRED_ANALOGY`).
+  - **Disentangled discourse generator** (`src/discourse.rs`): extracts
+    `(subject, relation, object)` triples and sentence syntax frames
+    (`SUBJ REL DET ADJ OBJ PUNCT`), then fills a frame with fresh payloads;
+    deterministic per seed (`--generate <seed>`, `/api/generate`).
+  - **Abductive gap detection**: `abduct_gaps` finds missing edges implied by
+    a super-node's members and proposes scored `Hypothesis` edges (never
+    `Observed`) (`--abduct`, `/api/abduct`).
+  - **Persistence v3**: `.hsg` header v3 records the epoch; v1/v2 snapshots
+    still load and migrate (edges get `SchemaMask::NONE`, epoch 1).
+  - New REST surfaces: `POST /api/analogy/index`, `/api/generate`, `/api/abduct`.
 ## Usage
 ```bash
-cargo test                         # 115 tests (53 unit + 5 m1 + 8 m2 + 8 m3 + 7 m4 + 6 m5 + 6 m6 + 11 m7 + 11 m8)
+cargo test                         # 145 tests (68 unit + 5 m1 + 8 m2 + 8 m3 + 7 m4 + 6 m5 + 6 m6 + 11 m7 + 11 m8 + 15 m9)
 cargo run --release -- --serve --port 8080
 ```
 One-shot CLI demos:
@@ -227,13 +257,16 @@ cargo run --release -- --serve --port 8080 --models-dir models --model default
 | `src/consolidate.rs` | Recursive concept super-node consolidation (depth 2..=4) |
 | `src/memory.rs` | RAM ceiling monitor (sysinfo RSS) + node/edge byte estimates |
 | `src/persist.rs` | `.hsg` binary save/load + cold-edge spill log |
-| `src/analogy.rs` | HDC role-filler bind/unbind, XOR vector analogies, relation transfer |
+| `src/analogy.rs` | HDC role-filler bind/unbind, XOR vector analogies, relation transfer, analogical invention + holographic analogy index |
 | `src/dream.rs` | Gated dream cycle: synthetic bridges between structural twins |
 | `src/server.rs` | axum router: REST `/api/*`, WebSocket `/ws`, embedded assets, model library, job control |
 | `src/job.rs` | shared pause/resume/stop + progress primitives for background jobs |
 | `src/starter.rs` | built-in starter corpus used when training with no input |
 | `src/standing.rs` | model standing: learned-association count, recall probe, stage, simulated dense equivalent |
 | `src/web.rs` | safe polite crawler: robots.txt, allowlist, SSRF guard, HTML extraction, frontier |
+| `src/subword.rs` | char n-gram vector blending, coreference register, condition-scope keys |
+| `src/discourse.rs` | disentangled discourse generator: syntax frames + concept payloads |
+| `tests/milestone9.rs` | M9 acceptance tests (8192-bit, schemas/epoch, clean-up, subword/coref/scopes, analogy index, discourse, abduction, v3) |
 | `tests/milestone5.rs` | M5 acceptance tests (safety defaults, robots, extraction, links, resume) |
 | `tests/milestone6.rs` | M6 acceptance tests (model library, background jobs, pause/stop) |
 | `tests/milestone7.rs` | M7 acceptance tests (one-click training on the starter corpus, default consolidate/dream) |

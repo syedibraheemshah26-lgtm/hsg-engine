@@ -138,6 +138,12 @@ impl<const WORDS: usize> HyperVector<WORDS> {
     }
 
     /// Exact Hamming distance via POPCNT.
+    ///
+    /// XOR + `count_ones()` per 64-bit word is the cheapest exact distance on
+    /// every target: LLVM lowers the loop to `vpternlog`/`vpxorq` + `vpopcntq`
+    /// when the CPU advertises AVX-512 VPOPCNTDQ, and to scalar `popcnt`
+    /// otherwise. `WORDS` is a const generic, so the loop is fully unrolled
+    /// with no bounds checks.
     #[inline]
     pub fn hamming_distance(&self, other: &Self) -> u32 {
         let mut d = 0u32;
@@ -154,6 +160,25 @@ impl<const WORDS: usize> HyperVector<WORDS> {
             c += w.count_ones();
         }
         c
+    }
+
+    /// Bitwise AND-popcount: number of positions where both vectors have a 1.
+    /// Used by the LSH/clean-up path to score agreement without allocation.
+    #[inline]
+    pub fn agree_bits(&self, other: &Self) -> u32 {
+        let mut c = 0u32;
+        for i in 0..WORDS {
+            c += (self.words[i] & other.words[i]).count_ones();
+        }
+        c
+    }
+
+    /// Similarity in permille (1000 = identical) without leaving the crate.
+    #[inline]
+    pub fn similarity_permille(&self, other: &Self) -> u32 {
+        let d = self.hamming_distance(other);
+        let bits = Self::BITS as u32;
+        ((bits - d) * 1000) / bits
     }
 
     /// Bit density in [0,1] as an integer ratio helper (no f32 stored).
@@ -258,13 +283,14 @@ pub fn similarity_permille<const WORDS: usize>(a: &HyperVector<WORDS>, b: &Hyper
     ((bits - d) * 1000) / bits
 }
 
-/// Runtime bit-width selector. The generic core is monomorphized for the three
+/// Runtime bit-width selector. The generic core is monomorphized for the
 /// supported widths; this enum lets the UI switch widths without unsafe code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BitWidth {
     Bits1024,
     Bits2048,
     Bits4096,
+    Bits8192,
 }
 
 impl BitWidth {
@@ -273,6 +299,7 @@ impl BitWidth {
             BitWidth::Bits1024 => 1024,
             BitWidth::Bits2048 => 2048,
             BitWidth::Bits4096 => 4096,
+            BitWidth::Bits8192 => 8192,
         }
     }
 
@@ -281,6 +308,7 @@ impl BitWidth {
             1024 => Some(BitWidth::Bits1024),
             2048 => Some(BitWidth::Bits2048),
             4096 => Some(BitWidth::Bits4096),
+            8192 => Some(BitWidth::Bits8192),
             _ => None,
         }
     }

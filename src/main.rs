@@ -20,8 +20,8 @@ struct Args {
     /// Name of the model to open/save from the dashboard (default: default).
     #[arg(long, default_value = "default")]
     model: String,
-    /// Bit width: 1024, 2048, 4096.
-    #[arg(long, default_value_t = 2048)]
+    /// Bit width: 1024, 2048, 4096, 8192 (default 8192).
+    #[arg(long, default_value_t = 8192)]
     bits: usize,
     /// Demo training file or inline text.
     #[arg(long)]
@@ -93,6 +93,16 @@ struct Args {
     /// stage, and a simulated dense equivalent (with its assumption).
     #[arg(long, default_value_t = false)]
     standing: bool,
+    /// Generate a sentence from the discourse model (syntax frames + payloads)
+    /// using this deterministic seed.
+    #[arg(long)]
+    generate: Option<usize>,
+    /// Run abductive gap detection over super-nodes and propose Hypothesis edges.
+    #[arg(long, default_value_t = false)]
+    abduct: bool,
+    /// Max abductive hypotheses proposed by --abduct.
+    #[arg(long, default_value_t = 64)]
+    abduct_max: usize,
 }
 fn main() {
     let args = Args::parse();
@@ -103,8 +113,9 @@ fn main() {
     };
     match args.bits {
         1024 => run::<16>(&args, &cfg),
+        2048 => run::<32>(&args, &cfg),
         4096 => run::<64>(&args, &cfg),
-        _ => run::<32>(&args, &cfg),
+        _ => run::<128>(&args, &cfg),
     }
 }
 fn run<const WORDS: usize>(args: &Args, cfg: &ThinkConfig) {
@@ -274,6 +285,29 @@ fn run<const WORDS: usize>(args: &Args, cfg: &ThinkConfig) {
         for line in report.lines() {
             println!("{line}");
         }
+    }
+    if let Some(seed) = args.generate {
+        let model = hsg_engine::discourse::extract_discourse(&engine.graph, 64);
+        match hsg_engine::discourse::generate(&model, seed) {
+            Some(s) => {
+                eprintln!(
+                    "discourse: {} frame(s), {} triple(s), seed {seed}",
+                    model.frames.len(),
+                    model.triples.len()
+                );
+                println!("{s}");
+            }
+            None => eprintln!("discourse: no frames to generate from (train more text)"),
+        }
+    }
+    if args.abduct {
+        let report = engine.graph.abduct_gaps(args.abduct_max);
+        eprintln!(
+            "abduction: {} gap(s) on {} super-node(s), {} hypothesis edge(s) now",
+            report.proposed,
+            report.gaps_found,
+            engine.graph.hypothesis_edge_count()
+        );
     }
     if !args.prompt.is_empty() {
         let (answer, trace) = engine.think(&args.prompt, cfg);

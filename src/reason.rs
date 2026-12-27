@@ -48,6 +48,11 @@ pub struct HopTrace {
     pub step: u32,
     pub activated: Vec<(NodeId, String, u32)>,
     pub used_synthetic: bool,
+    /// Node the hop's working-memory vector was snapped to by clean-up memory
+    /// (None when no verified vector was close enough).
+    pub cleaned_up_to: Option<NodeId>,
+    /// Hamming distance between the noisy vector and the snapped vector.
+    pub clean_radius_used: u32,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -61,6 +66,84 @@ pub struct ThoughtTrace {
     pub thinking_steps: u32,
     /// The prompt already ended a sentence, so there was nothing to continue.
     pub complete_sentence: bool,
+    /// Total clean-up snaps performed across all hops of this reasoning run.
+    pub cleanups: u32,
+}
+
+/// Clean-up radius for the working-memory register: a noisy intermediate
+/// vector is snapped to the nearest verified graph vector when it lands within
+/// `1/8` of the bit width (the same radius class the context match uses for
+/// 8-token keys, relaxed for a multi-hop bundle).
+pub fn cleanup_radius<const WORDS: usize>() -> u32 {
+    (HyperVector::<WORDS>::BITS as u32) / 8
+}
+
+/// Working-memory register: a single hypervector that is rewritten every hop.
+///
+/// After each hop the raw bundle is **cleaned up** by snapping it to the
+/// nearest verified graph node vector, then the next hop XOR-binds the cleaned
+/// vector instead of the drifting bundle. Snapping keeps repeated XOR binds
+/// from compounding quantization noise (in an integer codebook the bundle is
+/// almost never a stored code word, so unsnapped binds drift away from every
+/// real node).
+pub struct WorkingMemory<const WORDS: usize> {
+    pub vector: HyperVector<WORDS>,
+    /// Number of times this register has been snapped.
+    pub cleanups: u32,
+}
+
+impl<const WORDS: usize> WorkingMemory<WORDS> {
+    pub fn new(seed: HyperVector<WORDS>) -> Self {
+        Self {
+            vector: seed,
+            cleanups: 0,
+        }
+    }
+
+    /// Snap `self.vector` to the nearest verified node vector, preferring the
+    /// nodes currently activated. A node counts as verified when it is incident
+    /// to at least one Observed edge (hypotheses and dream bridges are not
+    /// verified knowledge).
+    ///
+    /// Returns `(snapped_node, distance)`; leaves the register untouched when
+    /// nothing lands inside the clean-up radius.
+    pub fn cleanup(
+        &mut self,
+        graph: &SparseGraph<WORDS>,
+        activated: &[NodeId],
+    ) -> Option<(NodeId, u32)> {
+        let radius = cleanup_radius::<WORDS>();
+        let scan = |ids: &[NodeId], best: &mut Option<(NodeId, u32)>| {
+            for &id in ids {
+                let Some(n) = graph.nodes.get(&id) else {
+                    continue;
+                };
+                if !graph.node_is_verified(id) {
+                    continue;
+                }
+                let d = self.vector.hamming_distance(&n.vector);
+                if d <= radius
+                    && best.map_or(true, |(bid, bd)| d < bd || (d == bd && id < bid))
+                {
+                    *best = Some((id, d));
+                }
+            }
+        };
+        let mut best: Option<(NodeId, u32)> = None;
+        scan(activated, &mut best);
+        if best.is_none() {
+            let top: Vec<NodeId> = graph.top_k(&self.vector, 16).into_iter().map(|(id, _)| id).collect();
+            scan(&top, &mut best);
+        }
+        if let Some((id, d)) = best {
+            if let Some(n) = graph.nodes.get(&id) {
+                self.vector = n.vector.clone();
+                self.cleanups += 1;
+            }
+            return Some((id, d));
+        }
+        None
+    }
 }
 
 /// Integer weight of an edge horizon: nearer context = stronger activation.
@@ -111,7 +194,7 @@ impl<const WORDS: usize> Engine<WORDS> {
         let start = tokens.len() - w;
         let mut parts: Vec<HyperVector<WORDS>> = Vec::with_capacity(w);
         for (k, tok) in tokens[start..].iter().rev().enumerate() {
-            parts.push(Tokenizer::encode::<WORDS>(tok).permute(64 * (k + 1)));
+            parts.push(crate::subword::subword_vector::<WORDS>(tok).permute(64 * (k + 1)));
         }
         HyperVector::bundle(&parts)
     }
@@ -247,6 +330,8 @@ impl<const WORDS: usize> Engine<WORDS> {
                             .unwrap_or(0),
                     )],
                     used_synthetic: false,
+                    cleaned_up_to: None,
+                    clean_radius_used: 0,
                 });
             }
             let mut frontier = HashMap::new();
@@ -317,7 +402,7 @@ impl<const WORDS: usize> Engine<WORDS> {
         // Legacy full-window fingerprint: System-2's working memory is a
         // spreading-activation register, not a context-node key, so it keeps
         // the shape the t2 multi-hop tests were tuned against.
-        let mut working_memory = self.context_vector(tokens);
+        let mut working_memory = WorkingMemory::new(self.context_vector(tokens));
         let mut layer = activation.clone();
 
         for step in 1..=cfg.thinking_steps {
@@ -342,7 +427,7 @@ impl<const WORDS: usize> Engine<WORDS> {
                     ));
                 }
             }
-            parts.push(working_memory.clone());
+            parts.push(working_memory.vector.clone());
             let next_wm = HyperVector::bundle(&parts).permute(64 * ((step as usize % 16) + 1));
 
             let mut next_layer: HashMap<NodeId, u64> = HashMap::new();
@@ -352,11 +437,17 @@ impl<const WORDS: usize> Engine<WORDS> {
                 if base == 0 {
                     continue;
                 }
-                let neighbours = self
+                // Schema rules: symmetric relations traverse both ways;
+                // ownership/causal relations only flow forward.
+                let out_nbrs = self.graph.outgoing_with(node, allow_synthetic, false);
+                let in_nbrs = self
                     .graph
-                    .outgoing(node, allow_synthetic)
+                    .incoming_with(node, allow_synthetic, false)
                     .into_iter()
-                    .chain(self.graph.incoming(node, allow_synthetic).into_iter());
+                    .filter(|nb| {
+                        SparseGraph::<WORDS>::schema_allows_backward(nb.schema)
+                    });
+                let neighbours = out_nbrs.into_iter().chain(in_nbrs);
                 for nb in neighbours {
                     if nb.edge_type == EdgeType::Synthetic {
                         if nb.weight > SYNTHETIC_WEIGHT_CAP {
@@ -387,8 +478,18 @@ impl<const WORDS: usize> Engine<WORDS> {
                 }
             }
 
-            // Bridge query: re-query with working memory for context nodes.
-            for (id, dist) in self.graph.top_k(&next_wm, cfg.beam_width) {
+            // Hop-by-hop clean-up memory: snap the noisy intermediate vector
+            // to the nearest verified graph node before the next XOR bind, so
+            // bit-drift cannot accumulate across hops.
+            let activated_ids: Vec<NodeId> = next_layer.keys().copied().collect();
+            let cleanup = working_memory.cleanup(&self.graph, &activated_ids);
+            if let Some((_id, _d)) = cleanup {
+                trace.cleanups += 1;
+            }
+
+            // Bridge query: re-query with the (cleaned-up) working memory for
+            // context nodes.
+            for (id, dist) in self.graph.top_k(&working_memory.vector, cfg.beam_width) {
                 if let Some(n) = self.graph.nodes.get(&id) {
                     if n.depth == 1 && dist <= crate::graph::context_match_radius::<WORDS>() {
                         let e = next_layer.entry(id).or_insert(0);
@@ -402,11 +503,18 @@ impl<const WORDS: usize> Engine<WORDS> {
                 }
             }
 
-            working_memory = next_wm;
+            // The cleaned vector is the register for the next hop; when no
+            // snap was possible, keep the raw bundle (still better than
+            // dropping the working memory entirely).
+            if cleanup.is_none() {
+                working_memory.vector = next_wm;
+            }
             trace.hops.push(HopTrace {
                 step,
                 activated: hop_activated,
                 used_synthetic,
+                cleaned_up_to: cleanup.map(|(id, _)| id),
+                clean_radius_used: cleanup.map(|(_, d)| d).unwrap_or(0),
             });
             trace.used_synthetic |= used_synthetic;
             layer = next_layer;
@@ -502,6 +610,7 @@ impl<const WORDS: usize> Engine<WORDS> {
             creativity_permille: cfg.creativity_permille,
             thinking_steps: cfg.thinking_steps,
             complete_sentence: false,
+            cleanups: 0,
         };
 
         // 1. Deterministic symbolic trigger: exact answer at max confidence.
@@ -537,6 +646,7 @@ impl<const WORDS: usize> Engine<WORDS> {
                 creativity_permille: cfg.creativity_permille,
                 thinking_steps: cfg.thinking_steps,
                 complete_sentence: false,
+                cleanups: 0,
             };
             let ranked = if cfg.thinking_steps > 0 {
                 self.system2_candidates(
