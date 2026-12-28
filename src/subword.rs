@@ -209,6 +209,42 @@ pub const ANAPHORA_MIN_FOLLOW_PERMILLE: u32 = 400;
 /// (a determiner-led token is the noun head, not an anaphor).
 pub const ANAPHORA_MAX_DET_HEAD_PERMILLE: u32 = 500;
 
+// ---------------------------------------------------------------------------
+// Anaphor vs. declaration-keyword separation (successor role consistency)
+// ---------------------------------------------------------------------------
+
+/// Minimum permille of occurrences that must introduce a *new binding* before a
+/// token is rejected as a structural keyword (a declaration operator like
+/// `let`). A binding-introduction occurrence is one where the token is followed
+/// by a newly-introduced identifier (first time it appears in the stream) AND a
+/// non-alphabetic Glue/Operator that binds it (an assignment or type operator).
+/// A true anaphor/variable is referenced inside operand/subject/object slots and
+/// never consistently introduces a binding.
+pub const ANAPHORA_MAX_BINDING_INTRO_PERMILLE: u32 = 400;
+/// Minimum permille of occurrences that must open a sentence/clause (occur at
+/// stream start or directly after a sentence terminator) before a token is
+/// rejected as a structural clause operator (e.g. `if`). Clause openers head
+/// conditional/declarative structure rather than slot-filling references.
+pub const ANAPHORA_MAX_CLAUSE_OPENER_PERMILLE: u32 = 800;
+
+// ---------------------------------------------------------------------------
+// Relaxed length for proven operator-like anaphors
+// ---------------------------------------------------------------------------
+
+/// Relaxed maximum character length for tokens that already pass **strict
+/// high-frequency / low-specificity operator statistics**: a token that is
+/// emergent Glue/Operator (topology-derived, no word list) and whose branching
+/// specificity is very low (many distinct successors) may be longer than
+/// [`ANAPHORA_MAX_LEN`], so multi-character anaphors in other languages or
+/// longer variable names can still emerge.
+pub const ANAPHORA_RELAXED_MAX_LEN: usize = 16;
+/// Maximum specificity permille for the relaxed length to apply. Specificity is
+/// `1000 / distinct_successors`, so <= 333 means at least 3 distinct
+/// continuations - an operator-like branching width.
+pub const ANAPHORA_RELAXED_MAX_SPECIFICITY_PERMILLE: u32 = 333;
+/// Minimum occurrences for the relaxed length to apply (high frequency).
+pub const ANAPHORA_RELAXED_MIN_OCCURRENCES: u32 = 3;
+
 /// Structural shape class of an entity mention, inferred without a lexicon:
 /// capitalisation (proper noun) and plural morphology.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -264,6 +300,23 @@ pub struct AnaphoraProfile {
     pub follows_common: u32,
     /// Occurrences whose preceding entity was a plural noun.
     pub follows_plural: u32,
+    /// Occurrences that introduce a *new binding*: the next token is a
+    /// newly-introduced identifier (first appearance in the stream) and the one
+    /// after that is a non-alphabetic Glue/Operator binding it (assignment or
+    /// type operator). This is the signature of a declaration keyword (`let`),
+    /// not of an anaphor/variable reference.
+    pub binding_intros: u32,
+    /// Occurrences that open a sentence/clause: at stream start or directly
+    /// after a sentence terminator. A high rate marks a clause operator (`if`).
+    pub clause_openers: u32,
+    /// Occurrences whose immediate successor is a topology-discovered relation
+    /// bridge (a predicate). A subject anaphor is followed by its predicate; a
+    /// clause operator is not.
+    pub bridge_successors: u32,
+    /// Set by [`detect_anaphora`] when the token passes the strict
+    /// high-frequency / low-specificity operator statistics that permit a
+    /// relaxed character-length cutoff (see [`ANAPHORA_RELAXED_MAX_LEN`]).
+    pub operator_like: bool,
 }
 
 fn permille_of(n: u32, d: u32) -> u32 {
@@ -287,6 +340,18 @@ impl AnaphoraProfile {
     pub fn determiner_head_permille(&self) -> u32 {
         permille_of(self.determiner_heads, self.occurrences)
     }
+    /// Permille of occurrences that introduce a new binding (declaration cue).
+    pub fn binding_intro_permille(&self) -> u32 {
+        permille_of(self.binding_intros, self.occurrences)
+    }
+    /// Permille of occurrences that open a sentence/clause (operator cue).
+    pub fn clause_opener_permille(&self) -> u32 {
+        permille_of(self.clause_openers, self.occurrences)
+    }
+    /// Permille of occurrences immediately followed by a relation bridge.
+    pub fn bridge_successor_permille(&self) -> u32 {
+        permille_of(self.bridge_successors, self.occurrences)
+    }
 
     /// Whether this occurrence profile is an emergent Anaphora Node.
     ///
@@ -295,13 +360,21 @@ impl AnaphoraProfile {
     ///  * high subject/object slot occupancy (>= 400 permille),
     ///  * follows an active content entity across adjacent clauses (>= 400),
     ///  * not a determiner-led noun head (< 500),
-    ///  * never a proper-noun name (no non-sentence-initial capitalised use).
+    ///  * never a proper-noun name (no non-sentence-initial capitalised use),
+    ///  * **not a declaration keyword**: does not consistently introduce a new
+    ///    binding (`binding_intro_permille < 400` - separates `let` from `z`),
+    ///  * **not a clause operator**: does not predominantly open clauses while
+    ///    never taking a predicate successor (`clause_opener_permille < 800`, or
+    ///    it leads a relation bridge at least half the time - separates `if`).
     pub fn is_anaphora(&self) -> bool {
         self.occurrences >= ANAPHORA_MIN_OCCURRENCES
             && self.slot_permille() >= ANAPHORA_MIN_SLOT_PERMILLE
             && self.follow_permille() >= ANAPHORA_MIN_FOLLOW_PERMILLE
             && self.determiner_head_permille() < ANAPHORA_MAX_DET_HEAD_PERMILLE
             && self.proper_mentions == 0
+            && self.binding_intro_permille() < ANAPHORA_MAX_BINDING_INTRO_PERMILLE
+            && !(self.clause_opener_permille() >= ANAPHORA_MAX_CLAUSE_OPENER_PERMILLE
+                && self.bridge_successor_permille() < 500)
     }
 
     /// The antecedent class this anaphor distributionally prefers, learned from
@@ -345,17 +418,25 @@ impl AnaphoraTable {
         &self.profiles
     }
 
-    /// True when `token` is an emergent Anaphora Node: short alphabetic shape
-    /// plus a qualifying occurrence profile.
+    /// True when `token` is an emergent Anaphora Node: alphabetic shape plus a
+    /// qualifying occurrence profile. The default length cutoff is
+    /// [`ANAPHORA_MAX_LEN`]; tokens flagged `operator_like` (strict
+    /// high-frequency / low-specificity operator statistics) get the relaxed
+    /// [`ANAPHORA_RELAXED_MAX_LEN`].
     pub fn is_anaphora(&self, token: &str) -> bool {
+        let Some(profile) = self.profiles.get(token) else {
+            return false;
+        };
         let len = token.chars().count();
-        if len == 0 || len > ANAPHORA_MAX_LEN || !token.chars().all(|c| c.is_alphabetic()) {
+        let max_len = if profile.operator_like {
+            ANAPHORA_RELAXED_MAX_LEN
+        } else {
+            ANAPHORA_MAX_LEN
+        };
+        if len == 0 || len > max_len || !token.chars().all(|c| c.is_alphabetic()) {
             return false;
         }
-        self.profiles
-            .get(token)
-            .map(|p| p.is_anaphora())
-            .unwrap_or(false)
+        profile.is_anaphora()
     }
 
     /// Distributional antecedent class preferred by `token`, if learned.
@@ -416,9 +497,26 @@ pub fn detect_anaphora<const WORDS: usize>(
         sentences.push(cur);
     }
 
+    // First-appearance index for every token: a token following `tok` is a
+    // *newly introduced binding* only when this occurrence is its first in the
+    // whole stream (declaration cue, e.g. `let x = ...`).
+    let mut first_pos: HashMap<&str, usize> = HashMap::new();
+    for (idx, tok) in tokens.iter().enumerate() {
+        first_pos.entry(tok.as_str()).or_insert(idx);
+    }
+    let is_alpha = |t: &str| !t.is_empty() && t.chars().all(|c| c.is_alphabetic());
+    let is_binding_op = |t: &str| {
+        !is_alpha(t)
+            && roles.is_glue(t)
+            && !crate::graph::ends_sentence(t)
+            && !is_punct(t)
+    };
+
     let mut profiles: HashMap<String, AnaphoraProfile> = HashMap::new();
     // The most recent active content entity, carried across adjacent clauses.
     let mut active: Option<String> = None;
+    // Global stream index of the current token, used for first-appearance tests.
+    let mut global_idx = 0usize;
     for sentence in &sentences {
         let frame = frame_for_sentence_with_roles(sentence, None, Some(&bridges), Some(&roles));
         for (i, tok) in sentence.iter().enumerate() {
@@ -448,6 +546,36 @@ pub fn detect_anaphora<const WORDS: usize>(
             if i > 0 && frame.roles[i - 1] == SlotRole::Determiner {
                 entry.determiner_heads += 1;
             }
+            // Clause-opener cue: the token starts the stream or follows a
+            // sentence terminator (e.g. a conditional `if`).
+            let prev_global = if global_idx > 0 {
+                tokens.get(global_idx - 1).map(|s| s.as_str())
+            } else {
+                None
+            };
+            if prev_global.is_none()
+                || prev_global.map(crate::graph::ends_sentence).unwrap_or(false)
+            {
+                entry.clause_openers += 1;
+            }
+            // Binding-introduction cue: next token is a newly-introduced
+            // identifier bound by a following non-alphabetic operator (`let x =`).
+            let next_global = global_idx + 1;
+            if let (Some(s1), Some(s2)) = (tokens.get(next_global), tokens.get(next_global + 1)) {
+                if is_alpha(s1)
+                    && first_pos.get(s1.as_str()) == Some(&next_global)
+                    && is_binding_op(s2)
+                {
+                    entry.binding_intros += 1;
+                }
+            }
+            // Bridge-successor cue: the immediate successor is a relation bridge
+            // (a predicate): the signature of a subject anaphor.
+            if let Some(s1) = tokens.get(global_idx + 1) {
+                if bridges.is_bridge(s1) {
+                    entry.bridge_successors += 1;
+                }
+            }
             if let Some(ante) = &active {
                 if ante != tok {
                     entry.entity_follows += 1;
@@ -461,17 +589,45 @@ pub fn detect_anaphora<const WORDS: usize>(
             if is_entity(tok) {
                 active = Some(tok.clone());
             }
+            global_idx += 1;
         }
     }
 
-    // Keep only short alphabetic tokens that are not Content Anchors: an anaphor
-    // is short and operator-like (often high-entropy, so it may be Glue), but a
+    // Strict high-frequency / low-specificity operator statistics: a token that
+    // is emergent Glue/Operator, branches widely (very low specificity) and
+    // recurs is permitted the relaxed length cutoff. Computed from the graph's
+    // own token statistics, never from spelling.
+    let stats = crate::roles::token_stats(graph);
+    let operator_like: HashMap<String, bool> = profiles
+        .iter()
+        .filter(|(tok, p)| {
+            let Some(id) = graph.token_map.get(tok.as_str()).map(|v| *v.value()) else {
+                return false;
+            };
+            let Some(s) = stats.get(&id) else {
+                return false;
+            };
+            roles.is_glue(tok)
+                && p.occurrences >= ANAPHORA_RELAXED_MIN_OCCURRENCES
+                && s.specificity_permille() <= ANAPHORA_RELAXED_MAX_SPECIFICITY_PERMILLE
+        })
+        .map(|(tok, _)| (tok.clone(), true))
+        .collect();
+
+    // Keep only alphabetic tokens that are not Content Anchors: an anaphor is
+    // short and operator-like (often high-entropy, so it may be Glue), but a
     // tight-neighbourhood Content Anchor (e.g. a determiner that happens to open
-    // sentences) is not anaphoric.
+    // sentences) is not anaphoric. Operator-like tokens get the relaxed length.
     let mut table = AnaphoraTable::new();
-    for (tok, profile) in profiles {
+    for (tok, mut profile) in profiles {
         let len = tok.chars().count();
-        if len == 0 || len > ANAPHORA_MAX_LEN || !tok.chars().all(|c| c.is_alphabetic()) {
+        profile.operator_like = operator_like.get(&tok).copied().unwrap_or(false);
+        let max_len = if profile.operator_like {
+            ANAPHORA_RELAXED_MAX_LEN
+        } else {
+            ANAPHORA_MAX_LEN
+        };
+        if len == 0 || len > max_len || !tok.chars().all(|c| c.is_alphabetic()) {
             continue;
         }
         if roles.is_content_anchor(&tok) {

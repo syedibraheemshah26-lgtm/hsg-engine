@@ -43,6 +43,8 @@ pub struct StandingReport {
     pub learned_associations: u64,
     pub memory_bytes: u64,
     pub context_nodes: usize,
+    /// Super-node hierarchy counts at depths 2, 3, 4 (Category, Domain, Archetype).
+    pub hierarchy_levels: [usize; 3],
     /// Number of labeled context nodes probed (0 for models saved before
     /// context labels existed - retrain to enable the recall probe).
     pub probe_total: usize,
@@ -260,6 +262,7 @@ pub fn measure<const WORDS: usize>(engine: &Engine<WORDS>) -> StandingReport {
         learned_associations,
         memory_bytes,
         context_nodes: depth_counts[1],
+        hierarchy_levels: g.supernode_levels(),
         probe_total: probes.len(),
         probe_exact,
         probe_short_total,
@@ -289,6 +292,10 @@ impl StandingReport {
         out.push(format!(
             "learned associations: {} (observed context->token edge weight)",
             self.learned_associations
+        ));
+        out.push(format!(
+            "super-node hierarchy: categories={} domains={} archetypes={}",
+            self.hierarchy_levels[0], self.hierarchy_levels[1], self.hierarchy_levels[2]
         ));
         out.push(format!(
             "stage: {} (level {}) - {}",

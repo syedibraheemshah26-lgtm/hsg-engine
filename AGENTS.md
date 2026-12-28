@@ -61,6 +61,25 @@ emergent statistical/topological properties derived from the graph.
   - `tests/milestone11.rs` (m11_a1..a4) proves English (`She/He/They/it`), Turkish
     (`O`), and code variables emerge with no pronoun list; `m9_t6` updated to the
     emergent `AnaphoraTable` API. Baseline 91 lib + 22 m9 + 4 m11 all pass.
+- **Milestone 11 Module B is DONE** (super-node hierarchy + meta-analogy):
+  - `consolidate.rs`: `consolidate_concepts()` builds Instance(d0) -> Category(d2)
+    -> Domain(d3) -> Archetype(d4) via integer Jaccard neighbour overlap
+    (`CLUSTER_JACCARD_PERMILLE=400`) + 8192-bit bundle-centroid similarity
+    (`CLUSTER_CENTROID_PERMILLE=600`); idempotent. `consolidate_relations()` now
+    sorts relation keys so super-node ids are reproducible across runs.
+  - `analogy.rs`: `MetaTransformation<WORDS>` + `AnalogyIndex::extract_meta_transformations()`
+    (ascension child->parent d2->d3 and relation-role rel-subj[R]->rel-obj[R]) and
+    `AnalogyIndex::predict_meta()` (tagged `AnalogyProvenance::InferredMetaAnalogy`,
+    deterministic label tie-breaks, significance-gated). `from_graph` now also
+    extracts meta-transformations.
+  - Anaphora edge cases: `let`/`if` rejected via binding-intro / clause-opener cues;
+    operator-like long names (len > 4) admitted via relaxed length
+    (`ANAPHORA_RELAXED_MAX_SPECIFICITY_PERMILLE=333`).
+  - Telemetry: `StandingReport.hierarchy_levels`, `StatusResponse.hierarchy_levels`,
+    `/api/analogy/index` accepts `meta_source` and reports `meta_transforms`.
+  - `tests/milestone11.rs` (m11_b1..b4) covers hierarchy emergence/idempotency,
+    meta-transformation extraction, meta-analogy transfer, keyword vs variable and
+    long-name anaphora. Full suite: 91 lib + 8 m11 + 92 milestone = 191 pass.
 - Note: `base_state.json` under
   `C:\Users\ABDULLAH\.openhands\agent-canvas\dev_conversations\<id>\` plus the
   agent-server `/api/conversations/<id>/events/search?body=...` endpoint (auth

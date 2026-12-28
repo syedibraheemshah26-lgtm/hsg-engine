@@ -276,6 +276,8 @@ struct StatusResponse {
     nodes: usize,
     edges: usize,
     depth_counts: [usize; 5],
+    /// Super-node hierarchy counts at depths 2, 3, 4 (Category, Domain, Archetype).
+    hierarchy_levels: [usize; 3],
     observed_edges: usize,
     synthetic_edges: usize,
     estimated_bytes: u64,
@@ -360,6 +362,10 @@ struct AnalogyIndexRequest {
     max_triples: Option<usize>,
     #[serde(default)]
     source: Option<String>,
+    /// Optional super-node label to query at the abstract category/domain level
+    /// (e.g. `rel-subj[owns]`). When set, a meta-transformation is transferred.
+    #[serde(default)]
+    meta_source: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -542,6 +548,7 @@ async fn status<const WORDS: usize>(State(state): State<Arc<AppState<WORDS>>>) -
         nodes: g.node_count(),
         edges: g.edge_count(),
         depth_counts: g.node_depth_counts(),
+        hierarchy_levels: g.supernode_levels(),
         observed_edges: observed,
         synthetic_edges: synthetic,
         estimated_bytes: g.estimated_bytes(),
@@ -672,6 +679,26 @@ async fn analogy_index<const WORDS: usize>(
     bump(&state);
     let engine = state.engine();
     let idx = AnalogyIndex::<WORDS>::from_graph(&engine.graph, req.max_triples.unwrap_or(64));
+    let meta_transforms = idx.meta_len();
+    if let Some(meta_source) = req.meta_source {
+        return match idx.predict_meta(&engine.graph, &meta_source) {
+            Some(p) => Json(serde_json::json!({
+                "answer": p.answer,
+                "distance": p.distance,
+                "confidence_permille": p.confidence_permille,
+                "provenance": "INFERRED_META_ANALOGY",
+                "basis": { "a": p.basis.0, "b": p.basis.1 },
+                "transforms": idx.len(),
+                "meta_transforms": meta_transforms,
+            })),
+            None => Json(serde_json::json!({
+                "answer": serde_json::Value::Null,
+                "provenance": "NONE",
+                "transforms": idx.len(),
+                "meta_transforms": meta_transforms,
+            })),
+        };
+    }
     let source = req.source.unwrap_or_default();
     match idx.predict(&engine.graph, &source) {
         Some(p) => Json(serde_json::json!({
@@ -681,11 +708,13 @@ async fn analogy_index<const WORDS: usize>(
             "provenance": "INFERRED_ANALOGY",
             "basis": { "a": p.basis.0, "b": p.basis.1 },
             "transforms": idx.len(),
+            "meta_transforms": meta_transforms,
         })),
         None => Json(serde_json::json!({
             "answer": serde_json::Value::Null,
             "provenance": "NONE",
             "transforms": idx.len(),
+            "meta_transforms": meta_transforms,
         })),
     }
 }

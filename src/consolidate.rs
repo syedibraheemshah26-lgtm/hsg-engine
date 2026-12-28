@@ -16,15 +16,32 @@ use crate::graph::{EdgeType, Horizon, NodeId, SparseGraph};
 use crate::hypervector::HyperVector;
 use std::collections::{HashMap, HashSet};
 
-/// Overlap-similarity threshold (permille) for two nodes to be grouped.
-/// Overlap (inter / min(|a|,|b|)) is used rather than Jaccard because a node's
-/// structural signature is dominated by the shared "frame" neighbours while
-/// its unique content words differ.
+/// Historical overlap-similarity threshold (permille); retained for callers
+/// that still reference it. Consolidation now clusters with the integer
+/// Jaccard threshold below.
 pub const CLUSTER_SIMILARITY_PERMILLE: u32 = 500;
+/// Jaccard similarity threshold (permille) for two structural signatures to
+/// eke out the same cluster. `jaccard = inter / union`, purely integer.
+pub const CLUSTER_JACCARD_PERMILLE: u32 = 400;
+/// Minimum bundle-centroid similarity (permille) for two *super-nodes* to
+/// merge. Used for the Category -> Domain (and deeper) steps, where the node
+/// vectors are bundle centroids over 8192-bit hypervectors.
+pub const CLUSTER_CENTROID_PERMILLE: u32 = 600;
 /// Minimum shared-neighbour set size to attempt a merge.
 pub const MIN_SIGNATURE_SIZE: usize = 2;
 /// Maximum number of clusters created in one consolidation pass.
 pub const MAX_CLUSTERS_PER_LEVEL: usize = 64;
+
+/// Human-readable name of a hierarchy depth: 2 = Category (from instances),
+/// 3 = Domain (from categories), 4 = Archetype (from domains).
+pub fn level_name(depth: u8) -> &'static str {
+    match depth {
+        2 => "category",
+        3 => "domain",
+        4 => "archetype",
+        _ => "instance",
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct ConsolidationReport {
@@ -54,16 +71,22 @@ pub fn overlap_permille(a: &HashSet<NodeId>, b: &HashSet<NodeId>) -> u32 {
 
 impl<const WORDS: usize> SparseGraph<WORDS> {
     /// Build a structural signature for `node` from its observed
-    /// incoming + outgoing neighbours, excluding self loops and depth-1
-    /// context nodes (those are position-specific and would defeat overlap).
+    /// incoming + outgoing neighbours, excluding self loops, depth-1 context
+    /// nodes (those are position-specific and would defeat overlap) and
+    /// *ancestor* super-nodes (depth strictly greater than the node's own).
+    ///
+    /// Excluding ancestors is what makes consolidation idempotent: creating a
+    /// deeper parent adds an edge from that parent to the node, which must not
+    /// perturb the node's own signature on a later pass.
     pub fn signature(&self, node: NodeId) -> HashSet<NodeId> {
         let mut sig = HashSet::new();
+        let own_depth = self.nodes.get(&node).map(|n| n.depth).unwrap_or(0);
         let mut consider = |other: NodeId| {
             if other == node {
                 return;
             }
             if let Some(n) = self.nodes.get(&other) {
-                if n.depth != 1 {
+                if n.depth != 1 && n.depth <= own_depth {
                     sig.insert(other);
                 }
             }
@@ -77,10 +100,20 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
         sig
     }
 
-    /// Run recursive consolidation: cluster depth-0 tokens into depth-2
-    /// category super-nodes, then depth-2 categories into depth-3 themes, then
-    /// depth-3 into depth-4 archetypes. Stops at `max_depth` (capped at 4) or
-    /// as soon as a level produces nothing (nothing to build deeper on).
+    /// Run recursive hierarchical consolidation:
+    ///
+    ///   * depth-0 tokens   -> depth-2 **Category** super-nodes
+    ///     (plus topology-discovered relation-role categories
+    ///      `rel-subj[...]` / `rel-obj[...]`);
+    ///   * depth-2 Category -> depth-3 **Domain** super-nodes;
+    ///   * depth-3 Domain   -> depth-4 **Archetype** super-nodes.
+    ///
+    /// Instance -> Category grouping uses Jaccard neighbour overlap; Category
+    /// -> Domain (and deeper) additionally requires **bundle-centroid
+    /// similarity** (the parent vectors are 8192-bit majority bundles, so two
+    /// categories merge only when both their structural neighbourhoods and
+    /// their semantic centroids agree). All similarity is integer permille.
+    /// Stops at `max_depth` (capped at 4).
     pub fn consolidate_concepts(&self, max_depth: u8) -> ConsolidationReport {
         let mut report = ConsolidationReport::default();
         let max_depth = max_depth.clamp(2, 4);
@@ -90,26 +123,33 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
         for _ in 0..rel_created {
             report.total_created += 1;
         }
-        // (source_depth, target_depth) pairs: tokens->categories, categories->themes, themes->archetypes.
-        let levels = [(0u8, 2u8), (2, 3), (3, 4)];
-        for (source_depth, target_depth) in levels {
+        // (source_depth, target_depth, require_centroid):
+        //   tokens     -> categories : Jaccard neighbour overlap;
+        //   categories -> domains    : Jaccard + bundle-centroid similarity;
+        //   domains    -> archetypes : Jaccard + bundle-centroid similarity.
+        let levels = [(0u8, 2u8, false), (2, 3, true), (3, 4, true)];
+        for (source_depth, target_depth, require_centroid) in levels {
             if target_depth > max_depth {
                 break;
             }
-            let created = self.consolidate_level(source_depth, target_depth, &mut report);
-            if created == 0 {
-                break;
-            }
+            self.consolidate_level(
+                source_depth,
+                target_depth,
+                require_centroid,
+                &mut report,
+            );
         }
         report
     }
 
-    /// Group nodes at `source_depth` by structural-signature overlap and
-    /// synthesize `target_depth` parent nodes. Returns the number created.
+    /// Group nodes at `source_depth` by structural-signature Jaccard overlap
+    /// (and, for super-nodes, bundle-centroid similarity) and synthesize
+    /// `target_depth` parent nodes. Returns the number created.
     fn consolidate_level(
         &self,
         source_depth: u8,
         target_depth: u8,
+        require_centroid: bool,
         report: &mut ConsolidationReport,
     ) -> usize {
         // 1. Collect candidate nodes at this depth and their signatures.
@@ -129,24 +169,27 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
         candidates.sort_by_key(|(id, _)| *id);
 
         // 2. Greedy clustering: assign each node to the first existing cluster
-        //    whose representative signature is similar enough.
-        let mut clusters: Vec<(usize, Vec<NodeId>, HashSet<NodeId>)> = Vec::new();
+        //    whose representative signature has Jaccard overlap >= threshold
+        //    (and, for super-nodes, whose bundle centroid is similar enough).
+        //    The representative is the first member (stable, so idempotent).
+        let mut clusters: Vec<(NodeId, Vec<NodeId>, HashSet<NodeId>)> = Vec::new();
         for (id, sig) in &candidates {
             let mut placed = false;
-            for (_rep_idx, members, rep_sig) in clusters.iter_mut() {
-                if overlap_permille(sig, rep_sig) >= CLUSTER_SIMILARITY_PERMILLE {
-                    members.push(*id);
-                    // Merge the signature into the representative set so the
-                    // cluster keeps growing coherently.
-                    for &s in sig {
-                        rep_sig.insert(s);
-                    }
-                    placed = true;
-                    break;
+            for (rep_id, members, rep_sig) in clusters.iter_mut() {
+                if jaccard_permille(sig, rep_sig) < CLUSTER_JACCARD_PERMILLE {
+                    continue;
                 }
+                if require_centroid
+                    && self.centroid_similarity(*id, *rep_id) < CLUSTER_CENTROID_PERMILLE
+                {
+                    continue;
+                }
+                members.push(*id);
+                placed = true;
+                break;
             }
             if !placed {
-                clusters.push((candidates.len(), vec![*id], sig.clone()));
+                clusters.push((*id, vec![*id], sig.clone()));
             }
         }
 
@@ -183,6 +226,16 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
             created += 1;
         }
         created
+    }
+
+    /// Similarity in permille between two nodes' **bundle-centroid** vectors
+    /// (the 8192-bit majority bundles that give super-nodes their meaning).
+    /// Returns 0 when either node is missing.
+    pub fn centroid_similarity(&self, a: NodeId, b: NodeId) -> u32 {
+        match (self.nodes.get(&a), self.nodes.get(&b)) {
+            (Some(na), Some(nb)) => na.vector.similarity_permille(&nb.vector),
+            _ => 0,
+        }
     }
 
     fn node_exists(&self, id: NodeId) -> bool {
@@ -273,7 +326,12 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
         }
         let mut created = 0usize;
         for (role, groups) in [("rel-subj", &subjects), ("rel-obj", &objects)] {
-            for (rel, members) in groups {
+            // Deterministic relation order so super-node ids are reproducible
+            // across runs (HashMap iteration order is otherwise arbitrary).
+            let mut rels: Vec<&String> = groups.keys().collect();
+            rels.sort();
+            for rel in rels {
+                let members = &groups[rel];
                 let mut member_ids: Vec<NodeId> = Vec::new();
                 for tok in members {
                     if let Some(id) = self.token_map.get(tok.as_str()).map(|v| *v.value()) {

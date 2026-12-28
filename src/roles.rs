@@ -165,12 +165,22 @@ pub fn token_stats<const WORDS: usize>(graph: &SparseGraph<WORDS>) -> HashMap<No
             continue;
         }
         // Predecessors from observed token→token incoming edges.
+        // Only depth-0 tokens count as genuine predecessors: a super-node
+        // membership edge (parent -> member) is not a next-token transition and
+        // must not perturb the token's emergent role.
         let mut preds: HashSet<NodeId> = HashSet::new();
         for nb in graph.incoming(n.id, false) {
             if nb.edge_type != EdgeType::Observed {
                 continue;
             }
-            preds.insert(nb.node);
+            let is_token = graph
+                .nodes
+                .get(&nb.node)
+                .map(|p| p.depth == 0)
+                .unwrap_or(false);
+            if is_token {
+                preds.insert(nb.node);
+            }
         }
         pred_sets.insert(n.id, preds);
         // Ensure a row exists even for tokens with no context observations.

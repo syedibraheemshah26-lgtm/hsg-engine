@@ -815,6 +815,32 @@ pub enum AnalogyProvenance {
     Observed,
     /// Derived by transferring a transformation vector across the index.
     InferredAnalogy,
+    /// Derived by transferring a **meta-transformation** vector across the
+    /// super-node hierarchy (category / domain level).
+    InferredMetaAnalogy,
+}
+
+/// A generalized **meta-transformation vector** extracted across super-node
+/// levels: `T = vec(source super-node) XOR vec(target super-node)`.
+///
+/// Unlike a token-level transformation (`Alice -> car`), a meta-transformation
+/// captures a relation between *abstract categories or domains* (e.g. a
+/// relation-role subject category -> its object category, or a category -> its
+/// parent domain). Because the operands are 8192-bit bundle centroids, the
+/// vector is a coarse, reusable mapping that transfers across sibling
+/// categories. Pure XOR, no floats.
+#[derive(Clone, Debug)]
+pub struct MetaTransformation<const WORDS: usize> {
+    /// Label of the source super-node (e.g. `rel-subj[owns]`, a domain label).
+    pub source: String,
+    /// Label of the target super-node.
+    pub target: String,
+    /// Depth of the source super-node (2 = category, 3 = domain, ...).
+    pub source_depth: u8,
+    /// Depth of the target super-node.
+    pub target_depth: u8,
+    /// `vec(source) XOR vec(target)`.
+    pub vector: HyperVector<WORDS>,
 }
 
 /// An analogy answer from the index.
@@ -830,10 +856,13 @@ pub struct IndexedAnalogy<const WORDS: usize> {
 }
 
 /// The holographic analogy index: transformation vectors built from verified
-/// relation pairs, queried by exact POPCNT Hamming distance.
+/// relation pairs, plus generalized meta-transformations extracted across
+/// super-node categories/domains. Queried by exact POPCNT Hamming distance.
 pub struct AnalogyIndex<const WORDS: usize> {
     /// (source A, target B, T = vec(A) XOR vec(B))
     transforms: Vec<(String, String, HyperVector<WORDS>)>,
+    /// Generalized meta-transformations across category/domain super-nodes.
+    meta: Vec<MetaTransformation<WORDS>>,
     max_entries: usize,
 }
 
@@ -841,6 +870,7 @@ impl<const WORDS: usize> AnalogyIndex<WORDS> {
     pub fn new(max_entries: usize) -> Self {
         Self {
             transforms: Vec::new(),
+            meta: Vec::new(),
             max_entries: max_entries.max(1),
         }
     }
@@ -851,6 +881,211 @@ impl<const WORDS: usize> AnalogyIndex<WORDS> {
 
     pub fn is_empty(&self) -> bool {
         self.transforms.is_empty()
+    }
+
+    /// Number of generalized meta-transformation vectors.
+    pub fn meta_len(&self) -> usize {
+        self.meta.len()
+    }
+
+    /// The generalized meta-transformations extracted across super-nodes.
+    pub fn meta_transformations(&self) -> &[MetaTransformation<WORDS>] {
+        &self.meta
+    }
+
+    /// Extract generalized **meta-transformation vectors** across the graph's
+    /// super-node hierarchy (categories at depth 2, domains at depth 3, ...).
+    ///
+    /// Two families of topology-derived meta-transformations are recorded:
+    ///
+    ///  * **ascension** `child -> parent`: for every super-node with depth >= 3,
+    ///    each depth-2 child it clusters yields `vec(child) XOR vec(parent)`.
+    ///    This is the reusable "instance category -> its domain" lift.
+    ///  * **relation-role transfer** `rel-subj[R] -> rel-obj[R]`: for every
+    ///    topology-discovered relation `R` that produced both a subject and an
+    ///    object super-node, `vec(rel-subj[R]) XOR vec(rel-obj[R])` captures
+    ///    "subject category -> object category" for that relation.
+    ///
+    /// Super-node membership edges are `LongRange` `parent -> child` (and the
+    /// reverse), so children are read from outgoing `LongRange` edges. Purely
+    /// integer/bitwise; capped at `max_entries`. Returns the number added.
+    pub fn extract_meta_transformations(
+        &mut self,
+        graph: &SparseGraph<WORDS>,
+        max_entries: usize,
+    ) -> usize {
+        let max = max_entries.max(1);
+        // Index super-nodes by label for O(1) relation-role lookups.
+        let mut by_label: std::collections::HashMap<String, NodeId> =
+            std::collections::HashMap::new();
+        let mut supernodes: Vec<(NodeId, u8, String)> = Vec::new();
+        for n in graph.nodes.iter() {
+            if n.depth >= 2 {
+                if let Some(l) = n.label.as_deref() {
+                    by_label.insert(l.to_string(), n.id);
+                    supernodes.push((n.id, n.depth, l.to_string()));
+                }
+            }
+        }
+        supernodes.sort_by_key(|(id, _, _)| *id);
+        let mut added = 0usize;
+        let mut push = |source: &str, target: &str, sd: u8, td: u8, v: HyperVector<WORDS>| -> bool {
+            if source == target || self.meta.len() >= max {
+                return false;
+            }
+            if self
+                .meta
+                .iter()
+                .any(|m| m.source == source && m.target == target)
+            {
+                return false;
+            }
+            self.meta.push(MetaTransformation {
+                source: source.to_string(),
+                target: target.to_string(),
+                source_depth: sd,
+                target_depth: td,
+                vector: v,
+            });
+            true
+        };
+        // 1. Ascension: child (depth 2) -> parent (depth >= 3).
+        for (pid, pdepth, plabel) in &supernodes {
+            if *pdepth < 3 {
+                continue;
+            }
+            let Some(parent) = graph.nodes.get(pid) else { continue };
+            for nb in graph.outgoing(*pid, false) {
+                let Some(child) = graph.nodes.get(&nb.node) else { continue };
+                if child.depth != 2 {
+                    continue;
+                }
+                let Some(clabel) = child.label.as_deref() else { continue };
+                let v = child.vector.xor(&parent.vector);
+                if push(clabel, plabel, child.depth, *pdepth, v) {
+                    added += 1;
+                }
+            }
+        }
+        // 2. Relation-role transfer: rel-subj[R] -> rel-obj[R].
+        for (_, _, label) in &supernodes {
+            let Some(rel) = label
+                .strip_prefix("rel-subj[")
+                .and_then(|r| r.strip_suffix(']'))
+            else {
+                continue;
+            };
+            let obj_label = format!("rel-obj[{rel}]");
+            let (Some(&sid), Some(&oid)) = (
+                by_label.get(label.as_str()),
+                by_label.get(obj_label.as_str()),
+            ) else {
+                continue;
+            };
+            let (Some(sn), Some(on)) = (graph.nodes.get(&sid), graph.nodes.get(&oid)) else {
+                continue;
+            };
+            let v = sn.vector.xor(&on.vector);
+            if push(label, &obj_label, sn.depth, on.depth, v) {
+                added += 1;
+            }
+        }
+        added
+    }
+
+    /// Predict the *abstract* target super-node for a query super-node by
+    /// transferring a stored meta-transformation (meta-analogy).
+    ///
+    /// `source_label` must name an existing super-node in `graph`. Every stored
+    /// meta-transformation whose source super-node is significantly similar to
+    /// the query is applied (`probe = vec(query) XOR T`) and snapped to the
+    /// nearest **super-node** (depth >= 2) by exact Hamming distance. The
+    /// transfer with the sharpest (lowest-distance) significant answer wins,
+    /// with ties broken by source proximity then label so the choice is
+    /// reproducible. Echoes of the query or the basis source are rejected.
+    ///
+    /// The result is a generalized category/domain-level guess, never a
+    /// token-level fact, and is tagged [`AnalogyProvenance::InferredMetaAnalogy`].
+    /// Returns `None` when no super-nodes, no meta-transformations, or no
+    /// significant transfer exist.
+    pub fn predict_meta(
+        &self,
+        graph: &SparseGraph<WORDS>,
+        source_label: &str,
+    ) -> Option<IndexedAnalogy<WORDS>> {
+        if self.meta.is_empty() {
+            return None;
+        }
+        // Locate the query super-node's vector.
+        let query_vec = graph
+            .nodes
+            .iter()
+            .find(|n| n.depth >= 2 && n.label.as_deref() == Some(source_label))
+            .map(|n| n.vector.clone())?;
+        // Evaluate every stored meta-transformation and keep the sharpest
+        // significant transfer (lowest answer distance, then closest source,
+        // then label order for determinism).
+        let mut best: Option<(u32, u32, String, usize, HyperVector<WORDS>)> = None;
+        for (i, m) in self.meta.iter().enumerate() {
+            let Some(src_vec) = graph
+                .nodes
+                .iter()
+                .find(|n| n.depth >= 2 && n.label.as_deref() == Some(m.source.as_str()))
+                .map(|n| n.vector.clone())
+            else {
+                continue;
+            };
+            let src_dist = query_vec.hamming_distance(&src_vec);
+            if !analogy_is_significant::<WORDS>(src_dist) {
+                continue;
+            }
+            let probe = query_vec.xor(&m.vector);
+            // Snap to the nearest super-node (depth >= 2), tie-broken by label.
+            let mut snap: Option<(u32, String)> = None;
+            for n in graph.nodes.iter() {
+                if n.depth < 2 {
+                    continue;
+                }
+                let Some(label) = n.label.as_deref() else { continue };
+                let d = probe.hamming_distance(&n.vector);
+                let better = match &snap {
+                    None => true,
+                    Some((bd, blabel)) => d < *bd || (d == *bd && label < blabel.as_str()),
+                };
+                if better {
+                    snap = Some((d, label.to_string()));
+                }
+            }
+            let Some((ans_dist, ans_label)) = snap else { continue };
+            if !analogy_is_significant::<WORDS>(ans_dist) {
+                continue;
+            }
+            // Reject echoing the query or the basis source back as the answer.
+            if ans_label == source_label || ans_label == m.source {
+                continue;
+            }
+            let better = match &best {
+                None => true,
+                Some((bd, bs, bl, _, _)) => {
+                    ans_dist < *bd
+                        || (ans_dist == *bd && src_dist < *bs)
+                        || (ans_dist == *bd && src_dist == *bs && ans_label < *bl)
+                }
+            };
+            if better {
+                best = Some((ans_dist, src_dist, ans_label, i, probe));
+            }
+        }
+        let (ans_dist, _, ans_label, idx, probe) = best?;
+        let basis = &self.meta[idx];
+        Some(IndexedAnalogy {
+            answer: ans_label,
+            distance: ans_dist,
+            confidence_permille: confidence_permille::<WORDS>(ans_dist),
+            provenance: AnalogyProvenance::InferredMetaAnalogy,
+            basis: (basis.source.clone(), basis.target.clone()),
+            probe,
+        })
     }
 
     /// Add a transformation for the pair `(a, b)`: `T = vec(a) XOR vec(b)`.
@@ -873,10 +1108,13 @@ impl<const WORDS: usize> AnalogyIndex<WORDS> {
 
     /// Build an index from the graph's verified relation pairs: for every
     /// Observed relation triple `(S, R, O)` we add the transformation
-    /// `S -> O` (the subject and object are related by R).
+    /// `S -> O` (the subject and object are related by R). Generalized
+    /// meta-transformations across any super-node hierarchy are also extracted.
     pub fn from_graph(graph: &SparseGraph<WORDS>, max_triples: usize) -> Self {
         let triples = extract_triples(graph, max_triples);
-        Self::from_triples(&triples, max_triples)
+        let mut idx = Self::from_triples(&triples, max_triples);
+        idx.extract_meta_transformations(graph, max_triples);
+        idx
     }
 
     /// Build the index from already-extracted triples, so a caller that has
