@@ -19,7 +19,7 @@ matrix multiplication and backpropagation with:
 - **Embedded dashboard + REST/WS server** (axum): dark-mode UI compiled into
   the binary, live graph stats over WebSocket, REST API for every engine op.
 ## Status
-**Milestones 1-7 complete.**
+**Milestones 1-10 complete.**
 - Milestone 1: core engine, LSH graph, System-2 reasoning, symbolic triggers,
   acceptance tests.
 - Milestone 2: rayon multi-threaded ingestion (deterministic, chunk-boundary
@@ -90,9 +90,32 @@ matrix multiplication and backpropagation with:
   - **Persistence v3**: `.hsg` header v3 records the epoch; v1/v2 snapshots
     still load and migrate (edges get `SchemaMask::NONE`, epoch 1).
   - New REST surfaces: `POST /api/analogy/index`, `/api/generate`, `/api/abduct`.
+- Milestone 10 (pure systems scaling & unsupervised structural learning):
+  - **Topology-driven relation discovery**: relations are discovered from the
+    graph's context-node topology (`discover_relational_bridges`, `BridgeTable`)
+    instead of a hardcoded verb list. A token is a relation when it bridges at
+    least two distinct `(subject, object)` pairs - or heads a phrase (a content
+    word followed by a function word and another content word) - so the same
+    mechanism works for any language or domain.
+  - **Triples from bridges**: `extract_triples` / `extract_triples_with_bridges`
+    / `extract_triples_from_window` take maximal windows only (complete clauses
+    or terminator-ended sentences), so mid-phrase objects are not extracted.
+  - **Topology Q&A fallback**: questions whose relation is not a known lexical
+    family fall back to a discovered relation and are verified against the
+    discovered triples (`yes` / `no` / retrieved filler).
+  - **Relation-role concepts**: `consolidate_relations` clusters entities that
+    share a discovered relation into `rel-subj[...]` / `rel-obj[...]` depth-2
+    super-nodes, run as part of `consolidate_concepts`.
+  - **Scaling**: streaming `.hsg` save (one node/edge encoded at a time,
+    byte-identical to the snapshot layout), sort+dedupe LSH candidate pooling,
+    and `/api/status` cognitive counters cached with a TTL on a node/edge
+    signature (one triple scan feeds both verified triples and the analogy
+    index) so polling never re-scans the graph.
+  - 158 tests passing (74 unit + 5 m1 + 8 m2 + 8 m3 + 7 m4 + 6 m5 + 6 m6 +
+    11 m7 + 11 m8 + 22 m9).
 ## Usage
 ```bash
-cargo test                         # 145 tests (68 unit + 5 m1 + 8 m2 + 8 m3 + 7 m4 + 6 m5 + 6 m6 + 11 m7 + 11 m8 + 15 m9)
+cargo test                         # 158 tests
 cargo run --release -- --serve --port 8080
 ```
 One-shot CLI demos:

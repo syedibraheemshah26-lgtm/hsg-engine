@@ -21,7 +21,10 @@
 //!
 //! All integer/bitwise; no floats.
 
-use crate::analogy::{extract_triples, is_content_word, is_relation_word, Triple};
+use crate::analogy::{
+    discover_relational_bridges, extract_triples_with_bridges, is_content_word, is_relation_word,
+    BridgeTable, Triple,
+};
 use crate::graph::SparseGraph;
 use crate::tokenizer::Tokenizer;
 
@@ -144,8 +147,14 @@ fn is_determiner(tok: &str) -> bool {
 ///   * function words and pronouns -> `Other`.
 ///
 /// If no relation is present the sentence has no subject/object structure and
-/// every content word is left as `Other`.
-pub fn frame_for_sentence(tokens: &[String], relation: Option<&str>) -> SyntaxFrame {
+/// every content word is left as `Other`. When `relation` is `None`, the
+/// relation position is discovered from the graph topology through `bridges`
+/// (never from a lexical verb list).
+pub fn frame_for_sentence(
+    tokens: &[String],
+    relation: Option<&str>,
+    bridges: Option<&BridgeTable>,
+) -> SyntaxFrame {
     let n = tokens.len();
     let mut roles = vec![SlotRole::Other; n];
     for (i, tok) in tokens.iter().enumerate() {
@@ -154,13 +163,14 @@ pub fn frame_for_sentence(tokens: &[String], relation: Option<&str>) -> SyntaxFr
         }
     }
     // Locate the relation: the explicit one if supplied, otherwise the first
-    // relation word in the sentence.
+    // token the graph topology recognises as a relational bridge.
     let rel_idx = relation
         .and_then(|r| tokens.iter().position(|t| t.eq_ignore_ascii_case(r)))
         .or_else(|| {
+            let b = bridges?;
             tokens
                 .iter()
-                .position(|t| !crate::graph::ends_sentence(t) && is_relation_word(t))
+                .position(|t| !crate::graph::ends_sentence(t) && is_relation_word(t, b))
         });
     let Some(rel_idx) = rel_idx else {
         // No relation -> no subject/object structure.
@@ -309,8 +319,20 @@ pub fn extract_discourse<const WORDS: usize>(
     graph: &SparseGraph<WORDS>,
     max_triples: usize,
 ) -> DiscourseModel {
+    let bridges = discover_relational_bridges(graph);
+    let triples = extract_triples_with_bridges(graph, &bridges, max_triples);
+    extract_discourse_with_bridges(graph, &bridges, &triples)
+}
+
+/// As [`extract_discourse`], but reuses a precomputed bridge table and triple
+/// scan so callers that already scanned the graph (telemetry, analogy index)
+/// do not walk it again.
+pub fn extract_discourse_with_bridges<const WORDS: usize>(
+    graph: &SparseGraph<WORDS>,
+    bridges: &BridgeTable,
+    triples: &[Triple],
+) -> DiscourseModel {
     let mut model = DiscourseModel::new();
-    let triples = extract_triples(graph, max_triples);
     // Sentence skeletons: rebuild sentences from the context-node labels, which
     // carry the token sequence of each sentence fragment.
     let mut sentences: Vec<Vec<String>> = Vec::new();
@@ -357,7 +379,7 @@ pub fn extract_discourse<const WORDS: usize>(
         else {
             continue;
         };
-        let frame = frame_for_sentence(&sentence, Some(&triple.relation));
+        let frame = frame_for_sentence(&sentence, Some(&triple.relation), Some(&bridges));
         if frame.len() < 3 || frame.roles.len() != sentence.len() {
             continue;
         }
@@ -385,7 +407,7 @@ pub fn extract_discourse<const WORDS: usize>(
             model.templates.push(template);
         }
     }
-    model.triples = triples;
+    model.triples = triples.to_vec();
     model
 }
 
@@ -442,7 +464,7 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let frame = frame_for_sentence(&toks, Some("owns"));
+        let frame = frame_for_sentence(&toks, Some("owns"), None);
         assert_eq!(frame.roles[0], SlotRole::Subject);
         assert_eq!(frame.roles[1], SlotRole::Relation);
         assert_eq!(frame.roles[2], SlotRole::Determiner);
@@ -458,14 +480,14 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let frame = frame_for_sentence(&toks, None);
+        let frame = frame_for_sentence(&toks, None, None);
         assert!(frame.roles.iter().all(|r| *r != SlotRole::Subject));
         // A real sentence: the noun (car) is the object, never an adjective.
         let toks: Vec<String> = ["Alice", "owns", "a", "red", "car", "."]
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let frame = frame_for_sentence(&toks, Some("owns"));
+        let frame = frame_for_sentence(&toks, Some("owns"), None);
         assert_eq!(frame.roles[4], SlotRole::Object);
         assert_ne!(frame.roles[4], SlotRole::Adjective);
     }

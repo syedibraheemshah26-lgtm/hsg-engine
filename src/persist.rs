@@ -131,22 +131,26 @@ fn supported_version(v: u32) -> bool {
 }
 
 /// Save a graph to `path` as a binary `.hsg` snapshot (atomic via tmp+rename).
+///
+/// The payload is streamed in the exact bincode layout of
+/// `GraphSnapshot<WORDS>`: a small fixed prefix, each node encoded one at a
+/// time, then each edge encoded one at a time. Peak encode memory is therefore
+/// one node plus one edge, not the whole snapshot, and the output is
+/// byte-identical to a single `bincode::serialize(&graph.to_snapshot())`.
 pub fn save_hsg<const WORDS: usize>(
     graph: &SparseGraph<WORDS>,
     path: &Path,
     label: &str,
 ) -> Result<(), PersistError> {
-    let snapshot = graph.to_snapshot();
     let header = SnapshotHeader {
         words: WORDS as u32,
-        seed: snapshot.seed,
+        seed: graph.seed,
         label: label.to_string(),
-        nodes: Some(snapshot.nodes.len() as u64),
-        edges: Some(snapshot.edges.len() as u64),
-        epoch: Some(snapshot.epoch),
+        nodes: Some(graph.node_count() as u64),
+        edges: Some(graph.edge_count() as u64),
+        epoch: Some(graph.epoch()),
     };
     let header_bytes = bincode::serialize(&header).map_err(|e| PersistError::Encode(e.to_string()))?;
-    let payload = bincode::serialize(&snapshot).map_err(|e| PersistError::Encode(e.to_string()))?;
     let state_trailer = encode_state_trailer(&graph.temporal_state_snapshot());
 
     let tmp = path.with_extension("hsg.tmp");
@@ -155,16 +159,58 @@ pub fn save_hsg<const WORDS: usize>(
             fs::create_dir_all(parent)?;
         }
     }
-    {
-        let mut file = File::create(&tmp)?;
-        file.write_all(HSG_MAGIC)?;
-        file.write_all(&HSG_VERSION.to_le_bytes())?;
-        file.write_all(&(header_bytes.len() as u32).to_le_bytes())?;
-        file.write_all(&header_bytes)?;
-        file.write_all(&payload)?;
-        file.write_all(&state_trailer)?;
-        file.flush()?;
+    let mut writer = std::io::BufWriter::new(File::create(&tmp)?);
+    writer.write_all(HSG_MAGIC)?;
+    writer.write_all(&HSG_VERSION.to_le_bytes())?;
+    writer.write_all(&(header_bytes.len() as u32).to_le_bytes())?;
+    writer.write_all(&header_bytes)?;
+
+    // GraphSnapshot layout: seed, clock, next_id, nodes.len(), nodes...,
+    // edges.len(), edges..., epoch. `Vec::len` is u64 in bincode.
+    writer.write_all(&graph.seed.to_le_bytes())?;
+    writer.write_all(&graph.clock.load(std::sync::atomic::Ordering::Relaxed).to_le_bytes())?;
+    writer.write_all(&graph.next_node_id().to_le_bytes())?;
+    writer.write_all(&(graph.node_count() as u64).to_le_bytes())?;
+
+    // Nodes in deterministic id order. Only the id list is held; each node's
+    // vector is cloned, encoded and dropped one at a time.
+    let mut node_ids: Vec<crate::graph::NodeId> = graph.nodes.iter().map(|n| n.id).collect();
+    node_ids.sort_unstable();
+    let mut scratch = Vec::new();
+    for id in node_ids {
+        let Some(n) = graph.nodes.get(&id) else {
+            return Err(PersistError::Encode(format!("node {id} vanished during save")));
+        };
+        let node = NodeSnapshot {
+            id: n.id,
+            vector: n.vector.clone(),
+            token: n.token.clone(),
+            label: n.label.clone(),
+            depth: n.depth,
+            activation: n.activation.load(std::sync::atomic::Ordering::Relaxed),
+            last_touch: n.last_touch.load(std::sync::atomic::Ordering::Relaxed),
+        };
+        drop(n);
+        scratch.clear();
+        bincode::serialize_into(&mut scratch, &node)
+            .map_err(|e| PersistError::Encode(e.to_string()))?;
+        writer.write_all(&scratch)?;
     }
+
+    // Edges in deterministic (from, to, edge_type) order, one at a time.
+    let edges = graph.edges_snapshot();
+    writer.write_all(&(edges.len() as u64).to_le_bytes())?;
+    for edge in edges {
+        scratch.clear();
+        bincode::serialize_into(&mut scratch, &edge)
+            .map_err(|e| PersistError::Encode(e.to_string()))?;
+        writer.write_all(&scratch)?;
+    }
+    writer.write_all(&graph.epoch().to_le_bytes())?;
+
+    writer.write_all(&state_trailer)?;
+    writer.flush()?;
+    drop(writer);
     fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -554,6 +600,29 @@ mod tests {
         assert_eq!(loaded.node_depth_counts(), g.node_depth_counts());
         // A token lookup works after reload.
         assert!(loaded.token_map.contains_key("Alice"));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn streaming_save_is_byte_identical_to_snapshot_encoding() {
+        // The streaming writer must emit exactly the bincode layout of
+        // `GraphSnapshot`, so streaming is a pure memory optimisation.
+        let g = SparseGraph::<32>::new(21);
+        train(&g, "Alice owns a red car. Bob owns a blue bike.");
+        g.consolidate_concepts(4);
+        let path = temp_path("stream-identity");
+        save_hsg(&g, &path, "stream").unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let header_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let payload = &bytes[12 + header_len..];
+        // Strip the temporal-state trailer (starts with STATE_MAGIC near the end).
+        let graph_end = payload
+            .windows(4)
+            .rposition(|w| w == STATE_MAGIC)
+            .expect("state trailer present");
+        let encoded = &payload[..graph_end];
+        let expected = bincode::serialize(&g.to_snapshot()).unwrap();
+        assert_eq!(encoded, expected.as_slice(), "streamed payload must match snapshot bytes");
         let _ = fs::remove_file(&path);
     }
 

@@ -233,7 +233,7 @@ fn m9_t11_syntax_frame_and_generation() {
         .iter()
         .map(|s| s.to_string())
         .collect();
-    let frame = frame_for_sentence(&toks, Some("owns"));
+    let frame = frame_for_sentence(&toks, Some("owns"), None);
     assert_eq!(frame.roles[0], SlotRole::Subject);
     assert_eq!(frame.roles[1], SlotRole::Relation);
     assert_eq!(frame.roles[5], SlotRole::Punctuation);

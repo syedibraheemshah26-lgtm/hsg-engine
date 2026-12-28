@@ -240,23 +240,184 @@ pub fn is_content_word(tok: &str) -> bool {
     !is_function_word(tok) && !crate::graph::ends_sentence(tok)
 }
 
-/// True for any relation word: a word with a typed schema, or a generic
-/// transitive verb. Generic verbs participate in triples with `SchemaMask::NONE`
-/// so untyped relations are still recoverable for analogical transfer.
-pub fn is_relation_word(tok: &str) -> bool {
-    if !infer_schema(tok).is_empty() {
-        return true;
+/// Minimum number of distinct `(subject, object)` pairs a token must bridge,
+/// in at least this many distinct context windows, to be recognised as a
+/// Relational Bridge. Two distinct entity pairs is the smallest corpus that
+/// exhibits a reusable relation pattern, and this is a pure integer threshold
+/// - no dictionary of verbs, in any language.
+pub const RELATIONAL_BRIDGE_MIN_PAIRS: usize = 2;
+/// Minimum number of distinct context windows in which those pairs appear.
+pub const RELATIONAL_BRIDGE_MIN_WINDOWS: usize = 2;
+
+/// Structural relation discovery over the graph's context-node topology.
+pub struct BridgeTable {
+    /// Tokens that structurally bridge multiple `(subject, object)` pairs, with
+    /// their distinct-pair support (descending for deterministic reporting).
+    pub bridges: Vec<(String, usize)>,
+    /// Token -> whether it is a relational bridge (case-sensitive as stored).
+    bridge_set: std::collections::HashSet<String>,
+}
+
+impl BridgeTable {
+    /// Build a bridge table from already-extracted triples: a relation token
+    /// that occurs with at least two distinct `(subject, object)` pairs is a
+    /// bridge. Lets Q&A reuse a triple scan instead of re-discovering.
+    pub fn from_triples(triples: &[Triple]) -> Self {
+        use std::collections::{HashMap, HashSet};
+        let mut pairs: HashMap<String, HashSet<(String, String)>> = HashMap::new();
+        for t in triples {
+            pairs
+                .entry(t.relation.clone())
+                .or_default()
+                .insert((t.subject.clone(), t.object.clone()));
+        }
+        let mut bridges: Vec<(String, usize)> = pairs
+            .into_iter()
+            .filter(|(_, p)| p.len() >= RELATIONAL_BRIDGE_MIN_PAIRS)
+            .map(|(r, p)| (r, p.len()))
+            .collect();
+        bridges.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let bridge_set = bridges.iter().map(|(r, _)| r.clone()).collect();
+        Self { bridges, bridge_set }
     }
-    matches!(
-        tok.to_ascii_lowercase().as_str(),
-        "likes" | "like" | "loves" | "love" | "hates" | "hate" | "eats" | "eat" | "drinks"
-            | "drink" | "uses" | "use" | "knows" | "know" | "sees" | "see" | "wants" | "want"
-            | "needs" | "need" | "finds" | "find" | "keeps" | "keep" | "holds" | "hold"
-            | "drives" | "drive" | "rides" | "ride" | "reads" | "read" | "writes" | "write"
-            | "builds" | "build" | "makes" | "make" | "feeds" | "feed" | "visits" | "visit"
-            | "fears" | "fear" | "trusts" | "trust" | "helps" | "help" | "guards" | "guard"
-            | "wears" | "wear" | "carries" | "carry" | "teaches" | "teach" | "learns" | "learn"
-    )
+
+    pub fn is_bridge(&self, tok: &str) -> bool {
+        self.bridge_set.contains(tok)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bridge_set.is_empty()
+    }
+}
+
+/// Discover relational bridges from graph topology alone.
+///
+/// A *Relational Bridge* is a token `r` that, in multiple distinct context
+/// windows, sits between a content subject before it and a content object
+/// after it, and that connects at least `RELATIONAL_BRIDGE_MIN_PAIRS` distinct
+/// `(subject, object)` pairs. This is a degree/symmetry criterion on the graph
+/// (how many distinct entity pairs the token relates), not a lexical one, so it
+/// works identically across natural prose, code and any language.
+///
+/// Sentential contexts are still used to localise subject/object; the topology
+/// only decides *which* tokens count as relations. Fragments that do not end in
+/// a sentence terminator are included (clause-level extraction).
+pub fn discover_relational_bridges<const WORDS: usize>(
+    graph: &SparseGraph<WORDS>,
+) -> BridgeTable {
+    use std::collections::{HashMap, HashSet};
+    // For each candidate relation token: distinct (subject, object) pairs and
+    // the distinct windows they were found in.
+    let mut pairs: HashMap<String, HashSet<(String, String)>> = HashMap::new();
+    let mut windows: HashMap<String, HashSet<String>> = HashMap::new();
+    // Structural heads: content words that head a phrase (immediately followed
+    // by a function word that in turn leads to a content word). This recognises
+    // a relation from a single well-formed occurrence, e.g. "X drives the Y",
+    // without any lexical list.
+    let mut heads: HashSet<String> = HashSet::new();
+    let mut candidates: Vec<(NodeId, String)> = Vec::new();
+    for entry in graph.nodes.iter() {
+        let n = entry.value();
+        if n.depth == 1 {
+            if let Some(lbl) = n.label.as_deref() {
+                if lbl.starts_with("ctx[") {
+                    candidates.push((n.id, lbl.to_string()));
+                }
+            }
+        }
+    }
+    candidates.sort_by(|a, b| a.1.cmp(&b.1));
+    for (ctx_id, label) in candidates {
+        let _ = ctx_id;
+        let Some(seq) = label_tokens(&label) else {
+            continue;
+        };
+        // Only sentence-local windows count: a window that carries a sentence
+        // terminator before its last token is a legacy cross-sentence window
+        // (its first content word is a fragment of the previous sentence).
+        if seq[..seq.len().saturating_sub(1)]
+            .iter()
+            .any(|t| crate::graph::ends_sentence(t))
+        {
+            continue;
+        }
+        let window = normalize_window(&seq);
+        // A window's structure is: first content token = subject, the next
+        // content token = head relation, last content token = object. Only
+        // the head relation is a candidate, so modifiers between subject and
+        // object cannot masquerade as relations.
+        let content_positions: Vec<usize> = seq
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| is_content_word(t) && !is_function_word(t))
+            .map(|(i, _)| i)
+            .collect();
+        if content_positions.len() < 3 {
+            continue;
+        }
+        let subject = &seq[content_positions[0]];
+        let rel = &seq[content_positions[1]];
+        let object = &seq[*content_positions.last().unwrap()];
+        if crate::graph::ends_sentence(rel) || subject.eq_ignore_ascii_case(object) {
+            continue;
+        }
+        // Head structure: rel immediately follows the subject AND is followed
+        // by a function word that in turn leads to a content word. That is the
+        // shape of a relation heading a determiner phrase ("X drives the Y"),
+        // so a modifier inside a noun phrase ("I think that the car is red")
+        // cannot be mistaken for a relation.
+        let rel_pos = content_positions[1];
+        if rel_pos == content_positions[0] + 1
+            && rel_pos + 1 < seq.len()
+            && is_function_word(&seq[rel_pos + 1])
+            && !crate::graph::ends_sentence(&seq[rel_pos + 1])
+            && seq[rel_pos + 2..]
+                .iter()
+                .any(|t| is_content_word(t) && !is_function_word(t))
+        {
+            heads.insert(rel.clone());
+        }
+        pairs
+            .entry(rel.clone())
+            .or_default()
+            .insert((subject.clone(), object.clone()));
+        windows
+            .entry(rel.clone())
+            .or_default()
+            .insert(window);
+    }
+    let mut bridges: Vec<(String, usize)> = Vec::new();
+    let mut bridge_set = HashSet::new();
+    for (rel, distinct_pairs) in pairs {
+        let window_count = windows.get(&rel).map(|w| w.len()).unwrap_or(0);
+        if distinct_pairs.len() >= RELATIONAL_BRIDGE_MIN_PAIRS
+            && window_count >= RELATIONAL_BRIDGE_MIN_WINDOWS
+        {
+            bridges.push((rel.clone(), distinct_pairs.len()));
+            bridge_set.insert(rel);
+        }
+    }
+    // Structural heads are relations with a single well-formed occurrence.
+    for rel in heads {
+        if bridge_set.insert(rel.clone()) {
+            bridges.push((rel, 1));
+        }
+    }
+    bridges.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    BridgeTable {
+        bridges,
+        bridge_set,
+    }
+}
+
+/// A context window identity: the token sequence joined into a comparable key.
+fn normalize_window(seq: &[String]) -> String {
+    seq.join("\u{1}")
+}
+
+/// True when `tok` is recognised as a relation by graph structure.
+pub fn is_relation_word(tok: &str, bridges: &BridgeTable) -> bool {
+    bridges.is_bridge(tok)
 }
 
 /// Split a context-node label (`ctx[Alice owns a red car]`) into its tokens.
@@ -276,23 +437,40 @@ fn label_tokens(label: &str) -> Option<Vec<String>> {
 
 /// Recover `subject relation object` triples from the observed graph.
 ///
-/// The graph stores sentences as a chain of depth-1 context nodes: a context
-/// node's label is the tokens seen so far (`ctx[Alice owns a red car]`) and its
-/// Immediate Observed edge points at the next token. Concatenating the label
-/// with that next token therefore reconstructs a sentence fragment. A fragment
-/// ending at a sentence terminator is a complete sentence (when it fits the
-/// context window); for each relation word in it we take the nearest preceding
-/// content word as subject and the last content word before the terminator as
-/// object.
+/// Relations are discovered from **topology** (see [`discover_relational_bridges`]):
+/// a token that structurally bridges multiple `(subject, object)` pairs is a
+/// Relational Bridge, with no lexical verb dictionary. The graph stores
+/// sentences as a chain of depth-1 context nodes: a context node's label is the
+/// tokens seen so far (`ctx[Alice owns a red car]`) and its Observed edge points
+/// at the next token. Each label (and label + predicted token) is a fragment;
+/// for every bridge in it we take the nearest preceding content word as subject
+/// and the last following content word as object. Fragments are extracted
+/// **without requiring a trailing sentence terminator**, so clauses inside a
+/// longer sentence also yield triples.
 ///
-/// This is a deterministic, integer-only, allocation-light scan. The
-/// `max_triples` cap bounds the result.
+/// This is a deterministic, integer-only scan. The `max_triples` cap bounds the
+/// result; deduplication uses a hash set so it stays linear in the number of
+/// extracted triples.
 pub fn extract_triples<const WORDS: usize>(
     graph: &SparseGraph<WORDS>,
     max_triples: usize,
 ) -> Vec<Triple> {
+    let bridges = discover_relational_bridges(graph);
+    extract_triples_with_bridges(graph, &bridges, max_triples)
+}
+
+/// Same as [`extract_triples`] but reuses an already-discovered bridge table so
+/// a caller that needs both (e.g. the discourse model) scans the graph once.
+pub fn extract_triples_with_bridges<const WORDS: usize>(
+    graph: &SparseGraph<WORDS>,
+    bridges: &BridgeTable,
+    max_triples: usize,
+) -> Vec<Triple> {
     let mut out: Vec<Triple> = Vec::new();
     if max_triples == 0 {
+        return out;
+    }
+    if bridges.is_empty() {
         return out;
     }
     // Context nodes in deterministic order by label.
@@ -308,14 +486,16 @@ pub fn extract_triples<const WORDS: usize>(
         }
     }
     contexts.sort_by(|a, b| a.1.cmp(&b.1));
+    let mut seen: std::collections::HashSet<(String, String, String)> =
+        std::collections::HashSet::new();
     for (ctx_id, label) in contexts {
         if out.len() >= max_triples {
             break;
         }
-        let Some(mut seq) = label_tokens(&label) else {
+        let Some(seq) = label_tokens(&label) else {
             continue;
         };
-        // The token this context predicts completes the fragment.
+        // Tokens this context predicts (Observed outgoing edges to depth-0).
         let mut next_toks: Vec<String> = Vec::new();
         for nb in graph.outgoing(ctx_id, false) {
             if nb.edge_type != EdgeType::Observed {
@@ -330,51 +510,85 @@ pub fn extract_triples<const WORDS: usize>(
             }
         }
         next_toks.sort();
+        next_toks.dedup();
+        // A window contributes on its own when it already contains a bridge and
+        // has no content-word continuation (a complete clause). Terminator
+        // continuations are appended and extracted as complete sentences.
+        // Prefixes whose continuation is still a content word are skipped, so
+        // mid-phrase objects are not extracted as triples.
+        let has_bridge = seq.iter().any(|t| bridges.is_bridge(t));
+        let content_next = next_toks
+            .iter()
+            .any(|nt| is_content_word(nt) && !is_function_word(nt));
+        if has_bridge && !content_next {
+            extract_triples_from_window(&seq, bridges, &mut out, &mut seen, max_triples);
+            if out.len() >= max_triples {
+                break;
+            }
+        }
         for nt in next_toks {
+            if out.len() >= max_triples {
+                break;
+            }
             if !crate::graph::ends_sentence(&nt) {
                 continue;
             }
-            seq.push(nt.clone());
-            // Scan the fragment for relation words.
-            for (i, tok) in seq.iter().enumerate() {
-                if out.len() >= max_triples {
-                    break;
-                }
-                let schema = infer_schema(tok);
-                if !is_relation_word(tok) {
-                    continue;
-                }
-                // Subject: nearest preceding content word.
-                let subject = seq[..i]
-                    .iter()
-                    .rev()
-                    .find(|t| !is_function_word(t) && !crate::graph::ends_sentence(t))
-                    .cloned();
-                let Some(subject) = subject else { continue };
-                // Object: last content word after the relation before the terminator.
-                let object = seq[i + 1..]
-                    .iter()
-                    .filter(|t| !is_function_word(t) && !crate::graph::ends_sentence(t))
-                    .last()
-                    .cloned();
-                let Some(object) = object else { continue };
-                if subject == object {
-                    continue;
-                }
-                let t = Triple {
-                    subject,
-                    relation: tok.clone(),
-                    object,
-                    schema,
-                };
-                if !out.contains(&t) {
-                    out.push(t);
-                }
-            }
-            seq.pop();
+            let mut full = seq.clone();
+            full.push(nt);
+            extract_triples_from_window(&full, bridges, &mut out, &mut seen, max_triples);
         }
     }
     out
+}
+
+/// Extract `subject <bridge> object` triples from one token window.
+fn extract_triples_from_window(
+    seq: &[String],
+    bridges: &BridgeTable,
+    out: &mut Vec<Triple>,
+    seen: &mut std::collections::HashSet<(String, String, String)>,
+    max_triples: usize,
+) {
+    for i in 0..seq.len() {
+        if out.len() >= max_triples {
+            return;
+        }
+        let tok = &seq[i];
+        if !bridges.is_bridge(tok) {
+            continue;
+        }
+        // Subject: nearest preceding content word.
+        let Some(subject) = seq[..i]
+            .iter()
+            .rev()
+            .find(|t| is_content_word(t))
+            .cloned()
+        else {
+            continue;
+        };
+        // Object: last following content word (before any terminator or end).
+        let Some(object) = seq[i + 1..]
+            .iter()
+            .filter(|t| is_content_word(t))
+            .last()
+            .cloned()
+        else {
+            continue;
+        };
+        if subject.eq_ignore_ascii_case(&object) {
+            continue;
+        }
+        let key = (subject.clone(), tok.clone(), object.clone());
+        if !seen.insert(key) {
+            continue;
+        }
+        out.push(Triple {
+            subject,
+            relation: tok.clone(),
+            object,
+            schema: infer_schema(tok),
+        });
+    }
 }
 
 /// Alignment between two relation systems (A and B) by shared relation words
@@ -658,8 +872,15 @@ impl<const WORDS: usize> AnalogyIndex<WORDS> {
     /// Observed relation triple `(S, R, O)` we add the transformation
     /// `S -> O` (the subject and object are related by R).
     pub fn from_graph(graph: &SparseGraph<WORDS>, max_triples: usize) -> Self {
+        let triples = extract_triples(graph, max_triples);
+        Self::from_triples(&triples, max_triples)
+    }
+
+    /// Build the index from already-extracted triples, so a caller that has
+    /// scanned the graph once (telemetry counters) does not scan it again.
+    pub fn from_triples(triples: &[Triple], max_triples: usize) -> Self {
         let mut idx = Self::new(max_triples);
-        for t in extract_triples(graph, max_triples) {
+        for t in triples.iter().take(max_triples) {
             idx.insert(&t.subject, &t.object);
         }
         idx
@@ -814,6 +1035,45 @@ mod tests {
         assert!(
             triples.iter().any(|t| t.subject == "Bob" && t.relation == "owns" && t.object == "bike"),
             "expected (Bob, owns, bike), got {triples:?}"
+        );
+    }
+
+    #[test]
+    fn topology_discovers_relations_without_a_verb_list() {
+        // "owns" is never named in a dictionary: the relation is discovered
+        // because the same token bridges two distinct (subject, object) pairs.
+        let g = SparseGraph::<32>::new(16);
+        crate::ingest::ingest_text(
+            &g,
+            "Alice owns a red car. Bob owns a blue bike.",
+            &crate::ingest::IngestConfig::default(),
+        );
+        let bridges = discover_relational_bridges(&g);
+        assert!(bridges.is_bridge("owns"), "owns should be a relational bridge: {:?}", bridges.bridges);
+        assert!(!bridges.is_bridge("car"), "car must not be a relation");
+        assert!(!bridges.is_bridge("red"), "red must not be a relation");
+    }
+
+    #[test]
+    fn topology_discovers_relations_in_a_non_english_corpus() {
+        // Same structural pattern, tokens that are not English verbs. No
+        // lexical list can cover this, but topology can.
+        let g = SparseGraph::<32>::new(17);
+        crate::ingest::ingest_text(
+            &g,
+            "Ali sahiplenir kirmizi araba. Veli sahiplenir mavi bisiklet.",
+            &crate::ingest::IngestConfig::default(),
+        );
+        let bridges = discover_relational_bridges(&g);
+        assert!(
+            bridges.is_bridge("sahiplenir"),
+            "structural relation should be discovered: {:?}",
+            bridges.bridges
+        );
+        let triples = extract_triples(&g, 64);
+        assert!(
+            triples.iter().any(|t| t.subject == "Ali" && t.object == "araba"),
+            "expected (Ali, sahiplenir, araba), got {triples:?}"
         );
     }
 

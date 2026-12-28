@@ -522,6 +522,7 @@ function renderJob(j) {
         : `Crawl finished — ${j.result.pages_fetched} pages, ${fmtNum(j.result.tokens_ingested)} tokens, ${fmtNum(j.result.nodes)} nodes (${j.result.stopped_reason}).`)
         + (j.message ? ' ' + j.message : ''));
       refreshStatus();
+      refreshModels();
     }
     return;
   }

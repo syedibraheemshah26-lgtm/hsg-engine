@@ -12,6 +12,12 @@ use std::hash::{BuildHasherDefault, Hasher};
 pub const DEFAULT_TABLES: usize = 16;
 pub const DEFAULT_SAMPLES: usize = 12;
 pub const DEFAULT_BUCKETS: usize = 1 << DEFAULT_SAMPLES;
+/// Hard cap on the number of node IDs probed from any single table bucket.
+/// Bucket occupancy grows with graph size (~N / DEFAULT_BUCKETS); capping the
+/// probe depth keeps candidate collection and lookup latency flat at 300k-1M+
+/// nodes instead of degrading linearly with the corpus. The most recently
+/// inserted IDs are probed first because hot context nodes are allocated late.
+pub const MAX_BUCKET_PROBE: usize = 256;
 
 /// Identity hasher for integer bucket keys (fast, deterministic).
 #[derive(Default)]
@@ -71,24 +77,26 @@ impl<const WORDS: usize> LshIndex<WORDS> {
     }
 
     /// Collect unique candidate node IDs matching the query across all tables.
+    ///
+    /// Dedupe is sort + `dedup_unstable` (O(C log C)) instead of a linear
+    /// `seen.contains` scan per id (O(C^2)), and each table probes at most
+    /// `MAX_BUCKET_PROBE` ids, so candidate collection stays bounded as the
+    /// graph grows. IDs are returned in ascending order, which makes downstream
+    /// ranking deterministic.
     pub fn candidates(&self, query: &HyperVector<WORDS>) -> Vec<u32> {
-        let mut seen = Vec::new();
-        let mut out = Vec::new();
+        let mut out: Vec<u32> = Vec::new();
         for t in 0..self.tables.len() {
             let key = Self::bucket_key(&self.bit_positions[t], query);
             if let Some(bucket) = self.tables[t].get(&key) {
-                for &id in bucket {
-                    // Simple direct-mapped dedupe by ID for small candidate sets.
-                    let idu = id as usize;
-                    if !seen.contains(&id) {
-                        if seen.len() < 4096 {
-                            seen.push(idu as u32);
-                        }
-                        out.push(id);
-                    }
+                // Newest-first probe: hot context nodes are allocated late.
+                let probe = bucket.len().min(MAX_BUCKET_PROBE);
+                for &id in bucket[bucket.len() - probe..].iter() {
+                    out.push(id);
                 }
             }
         }
+        out.sort_unstable();
+        out.dedup();
         out
     }
 

@@ -742,8 +742,146 @@ impl<const WORDS: usize> Engine<WORDS> {
             return None;
         }
         let q = Self::parse_question(&words);
+        let relation = match q.relation.clone() {
+            Some(r) => r,
+            None => {
+                // No lexical relation word: fall back to a relation discovered
+                // from graph topology (a token bridging distinct entity pairs).
+                let tmp = Self::parse_question_topology(&words)?;
+                return self.answer_topological(&tmp);
+            }
+        };
+        if let Some(family) = crate::graph::relation_family(&relation) {
+            return self.answer_with_family(&q, &relation, family);
+        }
+        // The relation is not a known lexical family: ask topology whether it is
+        // a real relation in this graph, then verify against discovered triples.
+        let triples = crate::analogy::extract_triples(&self.graph, 512);
+        let bridges = crate::analogy::BridgeTable::from_triples(&triples);
+        if bridges.is_bridge(&relation) {
+            return self.answer_topological_with_triples(&q, &relation, &triples);
+        }
+        None
+    }
+
+    /// Answer a topology-discovered relation question using a fresh triple scan.
+    fn answer_topological(&self, q: &QuestionSlots) -> Option<String> {
+        let triples = crate::analogy::extract_triples(&self.graph, 512);
         let relation = q.relation.clone()?;
-        let family = crate::graph::relation_family(&relation)?;
+        let bridges = crate::analogy::BridgeTable::from_triples(&triples);
+        if !bridges.is_bridge(&relation) {
+            return None;
+        }
+        self.answer_topological_with_triples(q, &relation, &triples)
+    }
+
+    /// Verify a question whose relation was discovered from topology: the
+    /// subject/object slots must match a triple with that relation.
+    fn answer_topological_with_triples(
+        &self,
+        q: &QuestionSlots,
+        relation: &str,
+        triples: &[crate::analogy::Triple],
+    ) -> Option<String> {
+        let match_rel = |t: &crate::analogy::Triple| t.relation.eq_ignore_ascii_case(relation);
+        // Open question with subject but no object: return a known filler.
+        if let (Some(subject), None) = (&q.subject, &q.object) {
+            return triples
+                .iter()
+                .find(|t| {
+                    match_rel(t)
+                        && t.subject.eq_ignore_ascii_case(subject)
+                })
+                .map(|t| t.object.clone());
+        }
+        let subject = q.subject.clone()?;
+        let object = q.object.clone()?;
+        let match_subject = |t: &crate::analogy::Triple| {
+            match_rel(t) && t.subject.eq_ignore_ascii_case(&subject)
+        };
+        let match_object = |t: &crate::analogy::Triple| {
+            match_rel(t) && t.object.eq_ignore_ascii_case(&object)
+        };
+        // Subject given: is the object a known filler for it?
+        if triples.iter().any(match_subject) {
+            return Some(
+                if triples
+                    .iter()
+                    .any(|t| match_subject(t) && t.object.eq_ignore_ascii_case(&object))
+                {
+                    "yes".to_string()
+                } else {
+                    "no".to_string()
+                },
+            );
+        }
+        // Open question with object but no subject: return a known subject.
+        if q.subject.is_none() {
+            if let Some(t) = triples.iter().find(|t| match_object(t)) {
+                return Some(t.subject.clone());
+            }
+        }
+        None
+    }
+
+    /// Parse a question where the relation is not a known lexical word, using
+    /// the first non-auxiliary content word as a candidate and letting the
+    /// caller confirm it against topology.
+    fn parse_question_topology(words: &[String]) -> Option<QuestionSlots> {
+        let is_aux = |t: &String| {
+            matches!(
+                t.to_ascii_lowercase().as_str(),
+                "what" | "who" | "where" | "when" | "does" | "do" | "did" | "is" | "are"
+                    | "was" | "were" | "can" | "has" | "have" | "a" | "an" | "the" | "of"
+                    | "to" | "in" | "on" | "at" | "and" | "or" | "but" | "with" | "for"
+                    | "by" | "from" | "as" | "that" | "this" | "these" | "those" | "it"
+                    | "its" | "his" | "her" | "their" | "my" | "our" | "your" | "not" | "no"
+            )
+        };
+        let wh = words
+            .first()
+            .map(|t| t.to_ascii_lowercase())
+            .filter(|t| matches!(t.as_str(), "what" | "who" | "where" | "when"));
+        let positions: Vec<usize> = words
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| !is_aux(t))
+            .map(|(i, _)| i)
+            .collect();
+        if positions.len() < 2 {
+            return None;
+        }
+        if let Some(wh) = wh {
+            // Wh-question without an auxiliary: "<wh> <rel> <entity>".
+            // "who" asks for the subject (entity is the object); "what/where/
+            // when" ask for the object (entity is the subject).
+            let relation = words[positions[0]].clone();
+            let entity = words[positions[1]].clone();
+            return Some(if wh == "who" {
+                QuestionSlots { subject: None, relation: Some(relation), object: Some(entity) }
+            } else {
+                QuestionSlots { subject: Some(entity), relation: Some(relation), object: None }
+            });
+        }
+        // Yes/no form: subject, relation, object in content order.
+        let rel_i = positions[1];
+        let relation = words[rel_i].clone();
+        let subject = Some(words[positions[0]].clone());
+        let object = positions.last().copied().filter(|&i| i != rel_i).map(|i| words[i].clone());
+        Some(QuestionSlots {
+            subject,
+            relation: Some(relation),
+            object,
+        })
+    }
+
+    /// Answer a fact question whose relation belongs to a known lexical family.
+    fn answer_with_family(
+        &self,
+        q: &QuestionSlots,
+        relation: &str,
+        family: &'static str,
+    ) -> Option<String> {
         // Ownership / location state questions go through the temporal state
         // map so superseded values are never answered as current.
         if matches!(family, "owns" | "located" | "sold" | "left") {
@@ -995,5 +1133,19 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         assert_eq!(join_tokens(&toks), "The car. (red)");
+    }
+
+    #[test]
+    fn question_answered_from_topology_without_a_lexical_relation() {
+        // "sahiplenir" is not in any vocabulary list: it is discovered because
+        // it bridges two distinct (subject, object) pairs in the graph.
+        let e = Engine::<32>::new(31);
+        e.train_text("Ali sahiplenir kirmizi araba. Veli sahiplenir mavi bisiklet.");
+        let (a, _) = e.think("Does Ali sahiplenir araba?", &ThinkConfig::default());
+        assert!(a.starts_with("yes"), "topology should verify the fact: {a:?}");
+        let (a, _) = e.think("Does Ali sahiplenir bisiklet?", &ThinkConfig::default());
+        assert!(a.starts_with("no"), "topology should reject a false premise: {a:?}");
+        let (a, _) = e.think("What sahiplenir Ali?", &ThinkConfig::default());
+        assert_eq!(a, "araba", "topology should retrieve the object: {a:?}");
     }
 }

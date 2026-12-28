@@ -84,6 +84,12 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
     pub fn consolidate_concepts(&self, max_depth: u8) -> ConsolidationReport {
         let mut report = ConsolidationReport::default();
         let max_depth = max_depth.clamp(2, 4);
+        // Relation-role concepts first: entities that share a topology-discovered
+        // relation become a depth-2 super-node (`rel-subj[...]` / `rel-obj[...]`).
+        let rel_created = self.consolidate_relations();
+        for _ in 0..rel_created {
+            report.total_created += 1;
+        }
         // (source_depth, target_depth) pairs: tokens->categories, categories->themes, themes->archetypes.
         let levels = [(0u8, 2u8), (2, 3), (3, 4)];
         for (source_depth, target_depth) in levels {
@@ -229,6 +235,73 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
     pub fn supernode_levels(&self) -> [usize; 3] {
         let counts = self.node_depth_counts();
         [counts[2], counts[3], counts[4]]
+    }
+
+    /// Topology-driven relation consolidation: group tokens that play the same
+    /// *relational role* into depth-2 concept super-nodes.
+    ///
+    /// Relations are discovered from graph topology alone (no hardcoded verb
+    /// list): a token is a relation if it bridges multiple `(subject, object)`
+    /// pairs. For each discovered relation we then cluster:
+    ///   * its subjects  -> a `rel-subj[relation]` super-node, and
+    ///   * its objects   -> a `rel-obj[relation]` super-node,
+    /// so entities that share a relation become a structural concept (e.g. all
+    /// things owned, all things driven). Super-nodes are created with Observed
+    /// membership edges and are idempotent across passes.
+    ///
+    /// Returns the number of super-nodes created.
+    pub fn consolidate_relations(&self) -> usize {
+        let bridges = crate::analogy::discover_relational_bridges(self);
+        if bridges.is_empty() {
+            return 0;
+        }
+        let triples = crate::analogy::extract_triples_with_bridges(self, &bridges, 4096);
+        if triples.is_empty() {
+            return 0;
+        }
+        let mut subjects: HashMap<String, Vec<String>> = HashMap::new();
+        let mut objects: HashMap<String, Vec<String>> = HashMap::new();
+        for t in &triples {
+            subjects
+                .entry(t.relation.clone())
+                .or_default()
+                .push(t.subject.clone());
+            objects
+                .entry(t.relation.clone())
+                .or_default()
+                .push(t.object.clone());
+        }
+        let mut created = 0usize;
+        for (role, groups) in [("rel-subj", &subjects), ("rel-obj", &objects)] {
+            for (rel, members) in groups {
+                let mut member_ids: Vec<NodeId> = Vec::new();
+                for tok in members {
+                    if let Some(id) = self.token_map.get(tok.as_str()).map(|v| *v.value()) {
+                        if !member_ids.contains(&id) {
+                            member_ids.push(id);
+                        }
+                    }
+                }
+                member_ids.sort();
+                if member_ids.len() < 2 {
+                    continue;
+                }
+                let label = format!("{role}[{rel}]");
+                if self.has_supernode_for(2, &label) {
+                    continue;
+                }
+                let parent_vec = self.bundle_children(&member_ids);
+                let parent_id = self.alloc_node_labeled(parent_vec, None, Some(label), 2);
+                for &m in &member_ids {
+                    if self.node_exists(m) {
+                        self.add_edge(parent_id, m, EdgeType::Observed, Horizon::LongRange);
+                        self.add_edge(m, parent_id, EdgeType::Observed, Horizon::LongRange);
+                    }
+                }
+                created += 1;
+            }
+        }
+        created
     }
 }
 

@@ -96,17 +96,23 @@ pub struct AppState<const WORDS: usize> {
     /// Autosave the open model to `models_dir` when a job finishes.
     pub autosave: std::sync::atomic::AtomicBool,
     /// Cached cognitive counters (`verified_triples`, `syntax_frames`,
-    /// `analogy_patterns`) keyed by the graph mutation signature so repeated
-    /// `/api/status` / WS polls do not re-scan the graph.
-    cognitive_cache: parking_lot::Mutex<Option<(CognitiveSignature, CognitiveCounters)>>,
+    /// `analogy_patterns`) keyed by graph size and refreshed at most once per
+    /// `COGNITIVE_CACHE_TTL`. Polls (WS every 750 ms, `/api/status` every 3 s)
+    /// therefore never re-scan the graph, and training that bumps the epoch on
+    /// every sentence no longer invalidates the cache on each poll.
+    cognitive_cache: parking_lot::Mutex<Option<(CognitiveSignature, std::time::Instant, CognitiveCounters)>>,
 }
 
-/// Cheap signature of graph size + epoch used to invalidate the cognitive cache.
+/// How long a computed cognitive-counter snapshot is served before the next
+/// full-graph scan. Telemetry is a coarse health signal, not a fact source.
+const COGNITIVE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Cheap signature of graph size used to invalidate the cognitive cache when
+/// the graph grows or is swapped for another model.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CognitiveSignature {
     nodes: usize,
     edges: usize,
-    epoch: u32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -117,10 +123,14 @@ struct CognitiveCounters {
 }
 
 /// Compute the three cognitive counters from the graph. Raw integer scans only.
+/// A single triple scan is shared by the verified-triple count and the analogy
+/// index (which is built from the same triples) so the graph is walked once.
 fn compute_cognitive_counters<const WORDS: usize>(
     g: &crate::graph::SparseGraph<WORDS>,
 ) -> CognitiveCounters {
-    let triples = crate::analogy::extract_triples(g, usize::MAX);
+    // One bridge discovery and one triple scan feed all three counters.
+    let bridges = crate::analogy::discover_relational_bridges(g);
+    let triples = crate::analogy::extract_triples_with_bridges(g, &bridges, usize::MAX);
     let verified_triples = triples
         .iter()
         .filter(|t| {
@@ -133,8 +143,10 @@ fn compute_cognitive_counters<const WORDS: usize>(
             }
         })
         .count();
-    let syntax_frames = crate::discourse::extract_discourse(g, usize::MAX).frames.len();
-    let analogy_patterns = AnalogyIndex::<WORDS>::from_graph(g, usize::MAX).len();
+    let syntax_frames = crate::discourse::extract_discourse_with_bridges(g, &bridges, &triples)
+        .frames
+        .len();
+    let analogy_patterns = AnalogyIndex::<WORDS>::from_triples(&triples, usize::MAX).len();
     CognitiveCounters {
         verified_triples,
         syntax_frames,
@@ -169,15 +181,17 @@ impl<const WORDS: usize> AppState<WORDS> {
         let sig = CognitiveSignature {
             nodes: g.node_count(),
             edges: g.edge_count(),
-            epoch: g.epoch(),
         };
-        if let Some((cached_sig, counters)) = *self.cognitive_cache.lock() {
-            if cached_sig == sig {
+        if let Some((cached_sig, computed_at, counters)) = *self.cognitive_cache.lock() {
+            // An unchanged graph cannot change the counters, so serve the cached
+            // value forever while idle. A growing graph (training) is rescanned
+            // at most once per TTL rather than on every poll.
+            if cached_sig == sig || computed_at.elapsed() < COGNITIVE_CACHE_TTL {
                 return counters;
             }
         }
         let counters = compute_cognitive_counters(g);
-        *self.cognitive_cache.lock() = Some((sig, counters));
+        *self.cognitive_cache.lock() = Some((sig, std::time::Instant::now(), counters));
         counters
     }
 
@@ -587,7 +601,7 @@ async fn train<const WORDS: usize>(
 async fn think<const WORDS: usize>(
     State(state): State<Arc<AppState<WORDS>>>,
     Json(req): Json<ThinkRequest>,
-) -> Json<serde_json::Value> {
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     bump(&state);
     let cfg = ThinkConfig {
         thinking_steps: req.thinking_steps.min(5),
@@ -596,7 +610,13 @@ async fn think<const WORDS: usize>(
         ..Default::default()
     };
     let engine = state.engine();
-    let (answer, trace) = engine.think(&req.prompt, &cfg);
+    // Inference is synchronous CPU work over the graph; run it off the async
+    // worker threads so a long prompt cannot stall other requests or the WS loop.
+    let think_engine = engine.clone();
+    let prompt = req.prompt.clone();
+    let (answer, trace) = tokio::task::spawn_blocking(move || think_engine.think(&prompt, &cfg))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("think join error: {e}")))?;
     let mut body = serde_json::json!({ "answer": answer, "trace": trace });
     // An empty model answers nothing; say so instead of letting the UI show a
     // blank reply.
@@ -615,7 +635,7 @@ async fn think<const WORDS: usize>(
             "No learned continuation for that prompt. Try wording that appears in the training text, or add text to this model."
         );
     }
-    Json(body)
+    Ok(Json(body))
 }
 
 /// GET /api/standing - measure the open model against its own learned

@@ -566,6 +566,35 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
         self.edges.len()
     }
 
+    /// Next node id the graph will allocate (part of the persisted snapshot).
+    pub fn next_node_id(&self) -> NodeId {
+        self.next_id.load(Ordering::Relaxed)
+    }
+
+    /// All edges as sorted `EdgeSnapshot`s, matching `to_snapshot().edges`.
+    /// Exposed so persistence can stream edges without building a full
+    /// `GraphSnapshot` (which would hold every node vector at once).
+    pub fn edges_snapshot(&self) -> Vec<EdgeSnapshot> {
+        let mut edges: Vec<EdgeSnapshot> = self
+            .edges
+            .iter()
+            .map(|e| {
+                let (from, to, edge_type) = *e.key();
+                EdgeSnapshot {
+                    from,
+                    to,
+                    edge_type,
+                    horizon: e.horizon,
+                    weight: e.weight.load(Ordering::Relaxed),
+                    schema: e.schema,
+                    epoch: e.epoch.load(Ordering::Relaxed),
+                }
+            })
+            .collect();
+        edges.sort_by_key(|e| (e.from, e.to, e.edge_type as u8));
+        edges
+    }
+
     /// Observed context -> token edge weight learned so far (the engine's
     /// associative memory size, in units of single-token predictions).
     pub fn learned_transitions(&self) -> u64 {
@@ -1016,14 +1045,13 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
     /// Restricts results to nodes in the LSH candidate pool.
     pub fn top_k(&self, query: &HyperVector<WORDS>, k: usize) -> Vec<(NodeId, u32)> {
         let cands = self.lsh.read().candidates(query);
-        let mut scored: Vec<(NodeId, u32)> = cands
-            .into_iter()
-            .filter_map(|id| {
-                self.nodes.get(&id).map(|n| (id, query.hamming_distance(&n.vector)))
-            })
-            .collect();
+        let mut scored: Vec<(NodeId, u32)> = Vec::with_capacity(cands.len());
+        for id in cands {
+            if let Some(n) = self.nodes.get(&id) {
+                scored.push((id, query.hamming_distance(&n.vector)));
+            }
+        }
         scored.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
-        scored.dedup_by(|a, b| a.0 == b.0);
         scored.truncate(k);
         scored
     }
