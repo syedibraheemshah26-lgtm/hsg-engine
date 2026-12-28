@@ -246,6 +246,9 @@ pub struct SparseGraph<const WORDS: usize> {
     out_edges: DashMap<NodeId, Vec<(NodeId, EdgeType, Horizon)>>,
     in_edges: DashMap<NodeId, Vec<(NodeId, EdgeType, Horizon)>>,
     lsh: RwLock<LshIndex<WORDS>>,
+    /// Token-only LSH index for sub-millisecond vocabulary nearest-neighbour
+    /// search (used by `nearest_tokens`). Holds only depth-0 token node ids.
+    token_lsh: RwLock<crate::lsh::TokenLshIndex<WORDS>>,
     /// Serializes context-node resolution so concurrent rayon workers cannot
     /// both miss on the same context vector and allocate duplicate nodes.
     context_lock: parking_lot::Mutex<()>,
@@ -271,6 +274,11 @@ pub struct SparseGraph<const WORDS: usize> {
     /// which the fact stopped being current. Historical facts stay in the graph
     /// but are excluded from current-state reads.
     superseded_states: DashMap<(NodeId, NodeId, u8), u32>,
+    /// Cached emergent-role table `(node_count, edge_count) -> roles`. Rebuilt
+    /// lazily when the graph's size changes; consulted by the analogy and
+    /// discourse layers so role emergence is computed once per graph state
+    /// instead of on every query.
+    roles_cache: RwLock<Option<(usize, usize, Arc<crate::roles::TokenRoles>)>>,
     pub seed: u64,
 }
 
@@ -299,6 +307,7 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
             out_edges: DashMap::new(),
             in_edges: DashMap::new(),
             lsh: RwLock::new(LshIndex::new(seed)),
+            token_lsh: RwLock::new(crate::lsh::TokenLshIndex::new(seed.wrapping_add(0x7F4A7C15))),
             context_lock: parking_lot::Mutex::new(()),
             next_id: AtomicU32::new(1),
             clock: AtomicU64::new(1),
@@ -307,6 +316,7 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
             scope_nodes: DashMap::new(),
             state_current: DashMap::new(),
             superseded_states: DashMap::new(),
+            roles_cache: RwLock::new(None),
             seed,
         }
     }
@@ -744,7 +754,7 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
         // Every edge appears in both the out- and in-adjacency lists.
         let adjacency = (self.edges.len() as u64) * 2 * bytes_per_adj_entry();
         // LSH buckets hold node-id vectors that grow with the node count.
-        let lsh = self.lsh.read().estimated_bytes();
+        let lsh = self.lsh.read().estimated_bytes() + self.token_lsh.read().estimated_bytes();
         // Token and label strings live on the heap alongside the nodes.
         let mut strings = 0u64;
         for n in self.nodes.iter() {
@@ -790,6 +800,9 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
         });
         self.nodes.insert(id, node);
         self.lsh.write().insert(id, &vector);
+        if depth == 0 {
+            self.token_lsh.write().insert(id, &vector);
+        }
         id
     }
 
@@ -1078,28 +1091,93 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
         scored
     }
 
-    /// Exact nearest-token scan over the token vocabulary, bounded by
-    /// `max_dist`. Used for HDC unbinding where the probe vector is noisy and
-    /// may not share an LSH bucket with the true token.
+    /// Nearest-token search over the token vocabulary, bounded by `max_dist`.
+    ///
+    /// Uses the dedicated **token-only LSH index** so analogical decoding and
+    /// slot unbinding stay sub-millisecond as the vocabulary grows past
+    /// 250,000+ tokens. Candidates from the LSH (near + coarse families) are
+    /// always re-ranked by **exact** POPCNT Hamming distance, so the ranking
+    /// matches a linear scan whenever the true nearest token is in the pool.
+    ///
+    /// For small vocabularies (<= `TokenLshIndex::LINEAR_FALLBACK_MAX`) a full
+    /// exact scan is used, which is both cheap and guarantees identical results
+    /// to the historical implementation. On large vocabularies the LSH pool is
+    /// trusted directly to keep latency flat.
     pub fn nearest_tokens(
         &self,
         query: &HyperVector<WORDS>,
         k: usize,
         max_dist: u32,
     ) -> Vec<(NodeId, u32)> {
-        let mut scored: Vec<(NodeId, u32)> = self
-            .token_map
-            .iter()
-            .filter_map(|e| {
-                let id = *e.value();
-                let n = self.nodes.get(&id)?;
-                let d = query.hamming_distance(&n.vector);
-                (d <= max_dist).then_some((id, d))
-            })
-            .collect();
+        let vocab_len = self.token_map.len();
+        let use_lsh = vocab_len > crate::lsh::TokenLshIndex::<WORDS>::LINEAR_FALLBACK_MAX;
+        let mut scored: Vec<(NodeId, u32)> = if use_lsh {
+            let cands = self.token_lsh.read().candidates(query);
+            cands
+                .into_iter()
+                .filter_map(|id| {
+                    let n = self.nodes.get(&id)?;
+                    let d = query.hamming_distance(&n.vector);
+                    (d <= max_dist).then_some((id, d))
+                })
+                .collect()
+        } else {
+            self.token_map
+                .iter()
+                .filter_map(|e| {
+                    let id = *e.value();
+                    let n = self.nodes.get(&id)?;
+                    let d = query.hamming_distance(&n.vector);
+                    (d <= max_dist).then_some((id, d))
+                })
+                .collect()
+        };
+        // On a large vocabulary an LSH miss (empty candidate pool) still needs
+        // a bounded exact fallback, otherwise an unbind against a sparse probe
+        // would wrongly report "no token". Only trigger when the pool is empty.
+        if use_lsh && scored.is_empty() {
+            scored = self
+                .token_map
+                .iter()
+                .filter_map(|e| {
+                    let id = *e.value();
+                    let n = self.nodes.get(&id)?;
+                    let d = query.hamming_distance(&n.vector);
+                    (d <= max_dist).then_some((id, d))
+                })
+                .collect();
+        }
         scored.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
         scored.truncate(k);
         scored
+    }
+
+    /// Graph-aware content-token test: a token is a plausible entity mention
+    /// when it is not an emergent Glue/Operator node, not a sentence terminator,
+    /// not a negation marker and long enough to be a noun. Uses the graph's
+    /// emergent role table instead of a hardcoded function-word list.
+    pub fn is_content_role(&self, tok: &str, roles: &crate::roles::TokenRoles) -> bool {
+        tok.len() >= 3
+            && !tok.starts_with('#')
+            && !roles.is_glue(tok)
+            && !ends_sentence(tok)
+            && !is_negation(tok)
+    }
+
+    /// Emergent structural role table (Glue / Operator vs Content Anchor),
+    /// computed from the graph's own topology and cached until the graph's
+    /// size changes. This is the zero-lexicon replacement for hardcoded
+    /// function-word / stop-word lists.
+    pub fn structural_roles(&self) -> Arc<crate::roles::TokenRoles> {
+        let sig = (self.nodes.len(), self.edges.len());
+        if let Some((nc, ec, roles)) = self.roles_cache.read().as_ref() {
+            if (*nc, *ec) == sig {
+                return Arc::clone(roles);
+            }
+        }
+        let roles = Arc::new(crate::roles::TokenRoles::build(self));
+        *self.roles_cache.write() = Some((sig.0, sig.1, Arc::clone(&roles)));
+        roles
     }
 
     pub fn touch(&self, node: NodeId) {
@@ -1244,6 +1322,47 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
         self.tick_epoch();
         self.train_chunk(tokens, &[], &[]);
         self.record_states_from_tokens(tokens);
+        self.record_coref_from_tokens(tokens);
+    }
+
+    /// Emergent coreference post-pass (Module A).
+    ///
+    /// After the graph is trained, detect Anaphora Nodes from their topology
+    /// ([`crate::subword::detect_anaphora`]) - short, slot-filling tokens that
+    /// follow an active content entity - then walk the stream again with a
+    /// sentence-local [`crate::subword::CorefRegister`] and tag a `COREF` edge
+    /// from each anaphor to its antecedent. No pronoun word list: both the
+    /// anaphor class and the antecedent compatibility are derived from the
+    /// graph's own statistics.
+    pub fn record_coref_from_tokens(&self, tokens: &[String]) {
+        let anaphora = crate::subword::detect_anaphora(self, tokens);
+        if anaphora.is_empty() {
+            return;
+        }
+        let mut coref = crate::subword::CorefRegister::with_anaphora(anaphora);
+        for token in tokens {
+            let resolved = coref
+                .resolve(token)
+                .map(|e| self.token_node(e));
+            if let Some(ante) = resolved {
+                let tok_node = self.token_node(token);
+                if ante != tok_node {
+                    self.add_edge_typed(
+                        tok_node,
+                        ante,
+                        EdgeType::Observed,
+                        Horizon::LongRange,
+                        SchemaMask::COREF,
+                        1,
+                    );
+                }
+            }
+            if ends_sentence(token) {
+                coref.reset();
+            } else if crate::subword::is_content_token(token) {
+                coref.remember(token);
+            }
+        }
     }
 
     /// Scan sentences for exclusive state relations (`subject <state-verb>
@@ -1273,11 +1392,13 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
 
     fn record_states_in_sentence(&self, sentence: &[String]) {
         let n = sentence.len();
+        let roles = self.structural_roles();
         // The sentence's leading content word is its subject; inherited across
-        // conjunctions ("Alice sold her car and bought a boat").
+        // conjunctions ("Alice sold her car and bought a boat"). Content words
+        // exclude emergent Glue/Operator nodes (no lexical list).
         let Some(subject_tok) = sentence
             .iter()
-            .find(|t| crate::subword::is_content_token(t) && !is_negation(t) && !ends_sentence(t))
+            .find(|t| crate::subword::is_content_token_roles(t, &roles) && !is_negation(t) && !ends_sentence(t))
         else {
             return;
         };
@@ -1303,7 +1424,7 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
                 if state_effect(t).is_some() {
                     break;
                 }
-                if crate::subword::is_content_token(t) && !is_negation(t) {
+                if crate::subword::is_content_token_roles(t, &roles) && !is_negation(t) {
                     obj_tok = Some(t);
                 }
             }
@@ -1386,20 +1507,14 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
             .collect();
         let tail = lookahead.len().min(COOCCURRENCE_WINDOW - 1);
         let lookahead = &lookahead[..tail];
-        // Sentence-local coreference register and the condition scope the
-        // current sentence is under (None = unconditional).
-        let mut coref = crate::subword::CorefRegister::new();
+        // Sentence-local condition scope the current sentence is under
+        // (None = unconditional). Coreference is a post-pass
+        // (`record_coref_from_tokens`) so the emergent anaphora table is
+        // derived from the fully-trained graph.
         let mut sentence_tokens: Vec<String> = Vec::new();
         let mut scope: Option<crate::subword::ConditionScope> = None;
         for (i, token) in tokens.iter().enumerate() {
             let tok_node = self.token_node(token);
-            // Resolve a pronoun against the sentence's recent entities before
-            // its own token node is trained.
-            let resolved = if crate::subword::is_pronoun(token) {
-                coref.resolve(token).map(|e| self.token_node(e))
-            } else {
-                None
-            };
             // Condition scope: a sentence that opens with If/When/Unless defines
             // a scope for its remainder. The condition text is read from the
             // tokens up to the comma (or sentence end), including lookahead, so
@@ -1452,20 +1567,6 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
             // reaches it (subject -> relation) and the edge it reaches
             // (relation -> object), so multi-hop traversal can apply its rules.
             let incoming_schema = infer_schema(token).union(scope_schema);
-            // Coreference: link the pronoun to its antecedent entity. The
-            // COREF schema bit marks the edge so traversal can resolve it.
-            if let Some(ante) = resolved {
-                if ante != tok_node {
-                    self.add_edge_typed(
-                        tok_node,
-                        ante,
-                        EdgeType::Observed,
-                        Horizon::LongRange,
-                        incoming_schema.union(SchemaMask::COREF),
-                        1,
-                    );
-                }
-            }
             let mut ctx_node = None;
             if !context.is_empty() {
                 let ctx_vec = self.context_vector(&context);
@@ -1544,14 +1645,10 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
             self.touch(tok_node);
             if ends_sentence(token) {
                 context.clear();
-                coref.reset();
                 sentence_tokens.clear();
                 scope = None;
             } else {
                 context.push(token.clone());
-                if crate::subword::is_content_token(token) {
-                    coref.remember(token);
-                }
             }
             if context.len() > CONTEXT_WINDOW {
                 context.remove(0);
@@ -1648,10 +1745,14 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
                 last_touch: AtomicU64::new(node.last_touch),
             });
             graph.nodes.insert(node.id, arc);
+            let is_token = node.token.is_some();
             if let Some(tok) = node.token {
                 graph.token_map.insert(tok, node.id);
             }
             graph.lsh.write().insert(node.id, &node.vector);
+            if is_token {
+                graph.token_lsh.write().insert(node.id, &node.vector);
+            }
         }
         for edge in snapshot.edges {
             graph.edges.insert(

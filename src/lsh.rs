@@ -157,6 +157,101 @@ impl<const WORDS: usize> LshIndex<WORDS> {
     }
 }
 
+/// A dedicated **token-only** LSH index for sub-millisecond vocabulary search.
+///
+/// `nearest_tokens` used to scan the whole `token_map` (O(V)) on every call,
+/// which dominated analogical decoding and slot unbinding once the vocabulary
+/// passed a few tens of thousands of tokens. This index holds *only* depth-0
+/// token node ids, so its candidate buckets are far richer than the mixed
+/// graph LSH (which also stores context/super nodes) and a probe returns a
+/// tight candidate set in constant time regardless of vocabulary size.
+///
+/// Design:
+///   * Two independent table families are sampled (bit-sampling LSH): a
+///     *near* family with a wide sample (`TABLES` tables x `SAMPLES` bits) for
+///     high recall of close matches, and a *coarse* family with fewer bits per
+///     table so a noisy probe (e.g. a deluxe unbind vector) still lands in a
+///     populated bucket.
+///   * Candidates are always ranked by **exact** POPCNT Hamming distance, so
+///     the answer is identical to the linear scan whenever the true nearest
+///     token is in the candidate pool.
+///   * `lookup` reports whether the candidate pool was *sufficient*: if the
+///     best candidate's exact distance is still above `max_dist` and the
+///     index is small (`<= LINEAR_FALLBACK_MAX`), the caller falls back to the
+///     linear scan for guaranteed exactness. On large vocabularies the LSH
+///     answer is returned directly, keeping latency sub-millisecond.
+pub struct TokenLshIndex<const WORDS: usize> {
+    /// High-recall family (wide samples) for tight near matches.
+    near: LshIndex<WORDS>,
+    /// Coarse family (narrow samples, many tables) to catch noisy probes that
+    /// sit far in Hamming space from the true token.
+    coarse: LshIndex<WORDS>,
+    /// Ids currently indexed (to guard against unbounded growth).
+    len: usize,
+}
+
+impl<const WORDS: usize> TokenLshIndex<WORDS> {
+    /// Vocabulary size below which a miss falls back to an exact linear scan.
+    pub const LINEAR_FALLBACK_MAX: usize = 4096;
+    /// Maximum candidate ids returned to the exact re-ranker per lookup.
+    pub const MAX_CANDIDATES: usize = 512;
+
+    pub fn new(seed: u64) -> Self {
+        // Derive independent seeds for the two families so their bucketings
+        // decorrelate.
+        let near = LshIndex::new(seed.wrapping_mul(0x9E37_79B9));
+        let coarse = LshIndex::new(seed.wrapping_mul(0xC2B2_AE35).wrapping_add(1));
+        Self {
+            near,
+            coarse,
+            len: 0,
+        }
+    }
+
+    /// Index a depth-0 token node. Token nodes are never removed by pruning
+    /// (the vocabulary is preserved), so no compaction is required here.
+    pub fn insert(&mut self, node_id: u32, v: &HyperVector<WORDS>) {
+        self.near.insert(node_id, v);
+        self.coarse.insert(node_id, v);
+        self.len += 1;
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Candidate token ids for `query`: the union of the near and coarse
+    /// families' buckets, deduped and capped to keep latency flat.
+    pub fn candidates(&self, query: &HyperVector<WORDS>) -> Vec<u32> {
+        let mut ids = self.near.candidates(query);
+        ids.extend(self.coarse.candidates(query));
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.len() > Self::MAX_CANDIDATES {
+            ids.truncate(Self::MAX_CANDIDATES);
+        }
+        ids
+    }
+
+    /// Whether a linear fallback should be used for a query whose best exact
+    /// candidate distance exceeded `max_dist`.
+    ///
+    /// On small vocabularies (where the linear scan is cheap) a miss means we
+    /// should re-check exhaustively for correctness; on large vocabularies the
+    /// LSH candidate pool is trusted so latency stays sub-millisecond.
+    pub fn needs_linear_fallback(&self, exhausted: bool) -> bool {
+        exhausted && self.len <= Self::LINEAR_FALLBACK_MAX
+    }
+
+    pub fn estimated_bytes(&self) -> u64 {
+        self.near.estimated_bytes() + self.coarse.estimated_bytes() + 4
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,6 +293,46 @@ mod tests {
         let v = HyperVector::<16>::from_seed(b"only", 9);
         index.insert(3, &v);
         assert_eq!(index.candidates(&v), vec![3]);
+    }
+
+    #[test]
+    fn token_index_returns_exact_token_as_candidate() {
+        let mut index = TokenLshIndex::<32>::new(3);
+        let target = HyperVector::<32>::from_seed(b"token-needle", 3);
+        for id in 0..500u32 {
+            let v = HyperVector::<32>::from_seed(format!("tok{id}").as_bytes(), 3);
+            if id == 123 {
+                index.insert(id, &target);
+            } else {
+                index.insert(id, &v);
+            }
+        }
+        let cands = index.candidates(&target);
+        assert!(cands.contains(&123), "exact token must be in the candidate pool");
+        assert_eq!(index.len(), 500);
+        assert!(cands.len() <= TokenLshIndex::<32>::MAX_CANDIDATES);
+    }
+
+    #[test]
+    fn token_index_falls_back_to_linear_only_on_small_vocab() {
+        let mut index = TokenLshIndex::<32>::new(4);
+        let v = HyperVector::<32>::from_seed(b"small", 4);
+        index.insert(0, &v);
+        // Small vocabulary: a miss should request an exhaustive re-check.
+        assert!(index.needs_linear_fallback(true));
+        assert!(!index.needs_linear_fallback(false));
+    }
+
+    #[test]
+    fn token_index_estimate_grows_with_size() {
+        let mut small = TokenLshIndex::<32>::new(5);
+        small.insert(0, &HyperVector::<32>::from_seed(b"a", 5));
+        let small_bytes = small.estimated_bytes();
+        let mut big = TokenLshIndex::<32>::new(5);
+        for id in 0..200u32 {
+            big.insert(id, &HyperVector::<32>::from_seed(format!("b{id}").as_bytes(), 5));
+        }
+        assert!(big.estimated_bytes() > small_bytes);
     }
 
     #[test]

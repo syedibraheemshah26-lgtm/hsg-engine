@@ -219,25 +219,23 @@ pub struct Triple {
     pub schema: SchemaMask,
 }
 
-/// Function words that are never a subject or an object of a relation.
-fn is_function_word(tok: &str) -> bool {
-    matches!(
-        tok.to_ascii_lowercase().as_str(),
-        "a" | "an" | "the" | "of" | "to" | "in" | "on" | "at" | "and" | "or" | "but" | "with"
-            | "for" | "by" | "from" | "as" | "that" | "this" | "these" | "those" | "it" | "its"
-            | "his" | "her" | "their" | "my" | "our" | "your" | "is" | "are" | "was" | "were"
-            | "be" | "been" | "being" | "has" | "have" | "had" | "do" | "does" | "did" | "will"
-            | "would" | "can" | "could" | "may" | "might" | "shall" | "should" | "not" | "no"
-            | "then" | "than" | "so" | "very" | "also" | "just" | "only" | "all" | "some" | "any"
-            | "each" | "every" | "both" | "more" | "most" | "other" | "such" | "own" | "same"
-    )
+/// True for a content word: not an emergent Structural Glue / Operator node and
+/// not a sentence terminator. Used to pick the subject/object head of a triple
+/// and to reject determiners and auxiliaries from role slots.
+///
+/// This is kept as a standalone structural check for callers with **no** graph
+/// context: with no topology to consult, every non-terminator is a candidate
+/// content word (no lexical list is consulted). Graph-aware callers use
+/// [`crate::roles::TokenRoles::is_content`] which additionally rejects
+/// tokens that emerged as high-entropy glue/operators.
+pub fn is_content_word(tok: &str) -> bool {
+    !crate::graph::ends_sentence(tok)
 }
 
-/// True for a content word: not a function word and not a sentence terminator.
-/// Used to pick the subject/object head of a triple and to reject determiners
-/// and auxiliaries from role slots.
-pub fn is_content_word(tok: &str) -> bool {
-    !is_function_word(tok) && !crate::graph::ends_sentence(tok)
+/// Role-aware content-word test: a token is content when it is *not* an
+/// emergent Glue/Operator node and not a sentence terminator.
+fn is_content_in(roles: &crate::roles::TokenRoles, tok: &str) -> bool {
+    !roles.is_glue(tok) && !crate::graph::ends_sentence(tok)
 }
 
 /// Minimum number of distinct `(subject, object)` pairs a token must bridge,
@@ -327,6 +325,9 @@ pub fn discover_relational_bridges<const WORDS: usize>(
         }
     }
     candidates.sort_by(|a, b| a.1.cmp(&b.1));
+    // Emergent role table (glue/operator vs content anchor) from the graph's
+    // own topology - replaces the former hardcoded function-word list.
+    let roles = graph.structural_roles();
     for (ctx_id, label) in candidates {
         let _ = ctx_id;
         let Some(seq) = label_tokens(&label) else {
@@ -349,7 +350,7 @@ pub fn discover_relational_bridges<const WORDS: usize>(
         let content_positions: Vec<usize> = seq
             .iter()
             .enumerate()
-            .filter(|(_, t)| is_content_word(t) && !is_function_word(t))
+            .filter(|(_, t)| is_content_in(&roles, t))
             .map(|(i, _)| i)
             .collect();
         if content_positions.len() < 3 {
@@ -362,18 +363,18 @@ pub fn discover_relational_bridges<const WORDS: usize>(
             continue;
         }
         // Head structure: rel immediately follows the subject AND is followed
-        // by a function word that in turn leads to a content word. That is the
-        // shape of a relation heading a determiner phrase ("X drives the Y"),
-        // so a modifier inside a noun phrase ("I think that the car is red")
-        // cannot be mistaken for a relation.
+        // by a glue/operator token that in turn leads to a content word. That
+        // is the shape of a relation heading a determiner phrase ("X drives
+        // the Y"), so a modifier inside a noun phrase ("I think that the car
+        // is red") cannot be mistaken for a relation.
         let rel_pos = content_positions[1];
         if rel_pos == content_positions[0] + 1
             && rel_pos + 1 < seq.len()
-            && is_function_word(&seq[rel_pos + 1])
+            && roles.is_glue(&seq[rel_pos + 1])
             && !crate::graph::ends_sentence(&seq[rel_pos + 1])
             && seq[rel_pos + 2..]
                 .iter()
-                .any(|t| is_content_word(t) && !is_function_word(t))
+                .any(|t| is_content_in(&roles, t))
         {
             heads.insert(rel.clone());
         }
@@ -488,6 +489,7 @@ pub fn extract_triples_with_bridges<const WORDS: usize>(
     contexts.sort_by(|a, b| a.1.cmp(&b.1));
     let mut seen: std::collections::HashSet<(String, String, String)> =
         std::collections::HashSet::new();
+    let roles = graph.structural_roles();
     for (ctx_id, label) in contexts {
         if out.len() >= max_triples {
             break;
@@ -519,9 +521,9 @@ pub fn extract_triples_with_bridges<const WORDS: usize>(
         let has_bridge = seq.iter().any(|t| bridges.is_bridge(t));
         let content_next = next_toks
             .iter()
-            .any(|nt| is_content_word(nt) && !is_function_word(nt));
+            .any(|nt| is_content_in(&roles, nt));
         if has_bridge && !content_next {
-            extract_triples_from_window(&seq, bridges, &mut out, &mut seen, max_triples);
+            extract_triples_from_window(&seq, bridges, &roles, &mut out, &mut seen, max_triples);
             if out.len() >= max_triples {
                 break;
             }
@@ -535,7 +537,7 @@ pub fn extract_triples_with_bridges<const WORDS: usize>(
             }
             let mut full = seq.clone();
             full.push(nt);
-            extract_triples_from_window(&full, bridges, &mut out, &mut seen, max_triples);
+            extract_triples_from_window(&full, bridges, &roles, &mut out, &mut seen, max_triples);
         }
     }
     out
@@ -545,6 +547,7 @@ pub fn extract_triples_with_bridges<const WORDS: usize>(
 fn extract_triples_from_window(
     seq: &[String],
     bridges: &BridgeTable,
+    roles: &crate::roles::TokenRoles,
     out: &mut Vec<Triple>,
     seen: &mut std::collections::HashSet<(String, String, String)>,
     max_triples: usize,
@@ -557,11 +560,11 @@ fn extract_triples_from_window(
         if !bridges.is_bridge(tok) {
             continue;
         }
-        // Subject: nearest preceding content word.
+        // Subject: nearest preceding content word (not glue/operator).
         let Some(subject) = seq[..i]
             .iter()
             .rev()
-            .find(|t| is_content_word(t))
+            .find(|t| is_content_in(roles, t))
             .cloned()
         else {
             continue;
@@ -569,7 +572,7 @@ fn extract_triples_from_window(
         // Object: last following content word (before any terminator or end).
         let Some(object) = seq[i + 1..]
             .iter()
-            .filter(|t| is_content_word(t))
+            .filter(|t| is_content_in(roles, t))
             .last()
             .cloned()
         else {

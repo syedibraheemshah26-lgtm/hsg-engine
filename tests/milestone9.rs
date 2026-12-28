@@ -25,7 +25,7 @@ use hsg_engine::reason::WorkingMemory;
 use hsg_engine::server::{router, AppState};
 use hsg_engine::subword::{
     is_condition_opener, sentence_condition_scope, subword_similarity_permille, subword_vector,
-    CorefRegister,
+    AnaphoraProfile, AnaphoraTable, CorefRegister,
 };
 use hsg_engine::Engine;
 use http_body_util::BodyExt;
@@ -160,13 +160,49 @@ fn m9_t5_subword_similarity_prefers_morphological_neighbours() {
 
 #[test]
 fn m9_t6_coref_register_resolves_and_resets() {
-    let mut reg = CorefRegister::new();
+    // Emergent anaphora: the register resolves only tokens whose occurrence
+    // profile qualified as an Anaphora Node, choosing the most recent slot
+    // whose mention shape matches the anaphor's learned antecedent class.
+    let mut table = AnaphoraTable::new();
+    table.insert(
+        "she".into(),
+        AnaphoraProfile {
+            occurrences: 4,
+            slot_occupancies: 4,
+            entity_follows: 4,
+            follows_proper: 3,
+            ..Default::default()
+        },
+    );
+    table.insert(
+        "it".into(),
+        AnaphoraProfile {
+            occurrences: 4,
+            slot_occupancies: 4,
+            entity_follows: 4,
+            follows_common: 3,
+            ..Default::default()
+        },
+    );
+    table.insert(
+        "they".into(),
+        AnaphoraProfile {
+            occurrences: 4,
+            slot_occupancies: 4,
+            entity_follows: 4,
+            follows_plural: 3,
+            ..Default::default()
+        },
+    );
+    let mut reg = CorefRegister::with_anaphora(table);
     reg.remember("Alice");
     reg.remember("car");
     assert_eq!(reg.resolve("she"), Some("Alice"));
     assert_eq!(reg.resolve("it"), Some("car"));
     reg.remember("bikes");
     assert_eq!(reg.resolve("they"), Some("bikes"));
+    // A token that never qualified as an anaphor does not resolve.
+    assert_eq!(reg.resolve("car"), None);
     reg.reset();
     assert_eq!(reg.resolve("she"), None);
 }

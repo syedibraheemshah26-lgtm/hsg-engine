@@ -15,6 +15,7 @@ pub mod lsh;
 pub mod memory;
 pub mod persist;
 pub mod reason;
+pub mod roles;
 pub mod server;
 pub mod standing;
 pub mod starter;

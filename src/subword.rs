@@ -10,9 +10,13 @@
 //!  * **Distributional blending**: `blend_with_neighbours` folds a token's
 //!    strongest co-occurring neighbours into its vector (used to make rare
 //!    tokens inherit the context of the words they keep company with).
-//!  * **Coreference register**: a 3-slot sentence-local register that maps a
-//!    pronoun (`he`, `she`, `it`, `they`, `him`, `her`, `them`, `its`, ...) to
-//!    the most recent compatible entity token.
+//!  * **Emergent anaphora nodes**: no pronoun word list. A token becomes an
+//!    Anaphora Node from its occurrence profile (short operator-like token that
+//!    fills subject/object argument slots and follows an active content entity
+//!    across adjacent clauses), and its antecedent class (proper / common /
+//!    plural) is learned distributionally from the entities it follows.
+//!  * **Coreference register**: a 3-slot sentence-local register that maps an
+//!    emergent anaphor to the most recent compatible entity token.
 //!  * **Condition scopes**: `If` / `When` / `Unless` sentences get a scope
 //!    vector keyed by the condition text, so conditional knowledge lives in
 //!    its own subgraph and never leaks into unconditional recall.
@@ -20,6 +24,7 @@
 use crate::hypervector::HyperVector;
 use crate::tokenizer::{TokenKind, Tokenizer};
 use dashmap::DashMap;
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 /// Character n-gram size for subword blending.
@@ -187,49 +192,307 @@ pub fn nearest_by_subword<const WORDS: usize>(
 }
 
 // ---------------------------------------------------------------------------
-// Coreference register (3 slots)
+// Emergent anaphora nodes and the coreference register
 // ---------------------------------------------------------------------------
 
-/// Pronouns that refer back to a previously mentioned entity.
-pub fn is_pronoun(token: &str) -> bool {
-    matches!(
-        token.to_ascii_lowercase().as_str(),
-        "he" | "she" | "it" | "they" | "him" | "her" | "them" | "his" | "its" | "their"
-    )
+/// Maximum character length of an emergent Anaphora Node. Anaphors are short
+/// operator-like tokens, never long content words.
+pub const ANAPHORA_MAX_LEN: usize = 4;
+/// Minimum occurrences before a token can be judged anaphoric.
+pub const ANAPHORA_MIN_OCCURRENCES: u32 = 2;
+/// Minimum permille of occurrences that must fill a subject/object slot.
+pub const ANAPHORA_MIN_SLOT_PERMILLE: u32 = 400;
+/// Minimum permille of occurrences that must directly follow an active content
+/// entity (across adjacent clauses).
+pub const ANAPHORA_MIN_FOLLOW_PERMILLE: u32 = 400;
+/// Maximum permille of occurrences that may immediately follow a determiner
+/// (a determiner-led token is the noun head, not an anaphor).
+pub const ANAPHORA_MAX_DET_HEAD_PERMILLE: u32 = 500;
+
+/// Structural shape class of an entity mention, inferred without a lexicon:
+/// capitalisation (proper noun) and plural morphology.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AntecedentKind {
+    /// Capitalised singular ("Alice").
+    Proper,
+    /// Lower-case singular ("car").
+    Common,
+    /// Plural ("bikes", "dogs").
+    Plural,
 }
 
-/// Whether a pronoun can refer to an entity token.
-fn pronoun_matches(pronoun: &str, entity: &str) -> bool {
-    // Without a gender/animacy lexicon, the register uses two cheap surface
-    // cues: capitalisation (a proper noun is a person) and plurality (an
-    // entity ending in 's' is a plural). The categories are disjoint enough
-    // that a sentence's person and object pronouns pick different slots.
-    let lower = pronoun.to_ascii_lowercase();
-    let capitalized = entity
+/// Classify a mention by its surface shape (no word list).
+pub fn mention_kind(token: &str) -> AntecedentKind {
+    let capitalised = token
         .chars()
         .next()
-        .map(|c| c.is_ascii_uppercase())
+        .map(|c| c.is_uppercase())
         .unwrap_or(false);
-    let plural_entity = entity.ends_with('s') && !entity.ends_with("ss");
-    if matches!(lower.as_str(), "it" | "its") {
-        return !capitalized && !plural_entity;
+    let plural = token.ends_with('s') && !token.ends_with("ss");
+    if plural {
+        AntecedentKind::Plural
+    } else if capitalised {
+        AntecedentKind::Proper
+    } else {
+        AntecedentKind::Common
     }
-    if matches!(lower.as_str(), "they" | "them" | "their") {
-        return plural_entity;
+}
+
+/// Distributional profile of one token's occurrences, accumulated by the graph
+/// coref pass. Purely integer counts; the `is_anaphora` test derives permille
+/// rates on demand. This is the emergent replacement for a pronoun word list:
+/// a token becomes an Anaphora Node from its **occupancy profile** - it fills
+/// subject/object argument slots and follows an active content entity across
+/// adjacent clauses - never from its spelling.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AnaphoraProfile {
+    /// Total occurrences.
+    pub occurrences: u32,
+    /// Occurrences filling a subject/object argument slot.
+    pub slot_occupancies: u32,
+    /// Occurrences directly following an active content entity.
+    pub entity_follows: u32,
+    /// Occurrences immediately preceded by a determiner (noun-head cue).
+    pub determiner_heads: u32,
+    /// Occurrences capitalised in a non-sentence-initial position. A token used
+    /// this way is a proper-noun name, not an anaphor (sentence-initial capitals
+    /// do not count, so a pronoun that opens sentences is not mistaken for one).
+    pub proper_mentions: u32,
+    /// Occurrences whose preceding entity was a proper noun.
+    pub follows_proper: u32,
+    /// Occurrences whose preceding entity was a common singular noun.
+    pub follows_common: u32,
+    /// Occurrences whose preceding entity was a plural noun.
+    pub follows_plural: u32,
+}
+
+fn permille_of(n: u32, d: u32) -> u32 {
+    if d == 0 {
+        0
+    } else {
+        ((n as u64 * 1000) / d as u64) as u32
     }
-    // Personal singular pronouns (he/she/him/her/his) -> proper nouns.
-    capitalized && !plural_entity
+}
+
+impl AnaphoraProfile {
+    /// Permille of occurrences filling a subject/object slot.
+    pub fn slot_permille(&self) -> u32 {
+        permille_of(self.slot_occupancies, self.occurrences)
+    }
+    /// Permille of occurrences following an active content entity.
+    pub fn follow_permille(&self) -> u32 {
+        permille_of(self.entity_follows, self.occurrences)
+    }
+    /// Permille of occurrences immediately preceded by a determiner.
+    pub fn determiner_head_permille(&self) -> u32 {
+        permille_of(self.determiner_heads, self.occurrences)
+    }
+
+    /// Whether this occurrence profile is an emergent Anaphora Node.
+    ///
+    /// Criteria (all topology-derived, no lexical list):
+    ///  * repeated (>= 2 occurrences),
+    ///  * high subject/object slot occupancy (>= 400 permille),
+    ///  * follows an active content entity across adjacent clauses (>= 400),
+    ///  * not a determiner-led noun head (< 500),
+    ///  * never a proper-noun name (no non-sentence-initial capitalised use).
+    pub fn is_anaphora(&self) -> bool {
+        self.occurrences >= ANAPHORA_MIN_OCCURRENCES
+            && self.slot_permille() >= ANAPHORA_MIN_SLOT_PERMILLE
+            && self.follow_permille() >= ANAPHORA_MIN_FOLLOW_PERMILLE
+            && self.determiner_head_permille() < ANAPHORA_MAX_DET_HEAD_PERMILLE
+            && self.proper_mentions == 0
+    }
+
+    /// The antecedent class this anaphor distributionally prefers, learned from
+    /// the entities it follows. `None` when no entity-follow information exists.
+    pub fn preferred_antecedent(&self) -> Option<AntecedentKind> {
+        if self.follows_proper >= self.follows_common
+            && self.follows_proper >= self.follows_plural
+            && self.follows_proper > 0
+        {
+            Some(AntecedentKind::Proper)
+        } else if self.follows_plural >= self.follows_common && self.follows_plural > 0 {
+            Some(AntecedentKind::Plural)
+        } else if self.follows_common > 0 {
+            Some(AntecedentKind::Common)
+        } else {
+            None
+        }
+    }
+}
+
+/// Table of emergent anaphora profiles keyed by token string.
+#[derive(Clone, Debug, Default)]
+pub struct AnaphoraTable {
+    profiles: HashMap<String, AnaphoraProfile>,
+}
+
+impl AnaphoraTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, token: String, profile: AnaphoraProfile) {
+        self.profiles.insert(token, profile);
+    }
+
+    pub fn profile(&self, token: &str) -> Option<&AnaphoraProfile> {
+        self.profiles.get(token)
+    }
+
+    pub fn profiles(&self) -> &HashMap<String, AnaphoraProfile> {
+        &self.profiles
+    }
+
+    /// True when `token` is an emergent Anaphora Node: short alphabetic shape
+    /// plus a qualifying occurrence profile.
+    pub fn is_anaphora(&self, token: &str) -> bool {
+        let len = token.chars().count();
+        if len == 0 || len > ANAPHORA_MAX_LEN || !token.chars().all(|c| c.is_alphabetic()) {
+            return false;
+        }
+        self.profiles
+            .get(token)
+            .map(|p| p.is_anaphora())
+            .unwrap_or(false)
+    }
+
+    /// Distributional antecedent class preferred by `token`, if learned.
+    pub fn preferred_antecedent(&self, token: &str) -> Option<AntecedentKind> {
+        self.profiles.get(token).and_then(|p| p.preferred_antecedent())
+    }
+
+    pub fn len(&self) -> usize {
+        self.profiles.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.profiles.is_empty()
+    }
+}
+
+/// Detect emergent Anaphora Nodes from the trained graph's topology.
+///
+/// Scans `tokens` sentence by sentence. For each token it accumulates an
+/// [`AnaphoraProfile`] from structural signals only (no lexical list):
+///
+///  * **slot occupancy** - the token fills a `Subject` or `Object` slot of the
+///    sentence's emergent [`crate::discourse::SyntaxFrame`];
+///  * **entity follow** - an active content entity was seen earlier in the
+///    clause/sentence (tracked across adjacent clauses);
+///  * **determiner head** - the token was immediately preceded by an emergent
+///    determiner (a determiner-led token is the noun head, not an anaphor).
+///
+/// Tokens that emerged as Glue/Operators are skipped: the anaphor class is a
+/// distinct short, slot-filling, entity-following token. The result is a table
+/// the coref post-pass binds into a [`CorefRegister`].
+pub fn detect_anaphora<const WORDS: usize>(
+    graph: &crate::graph::SparseGraph<WORDS>,
+    tokens: &[String],
+) -> AnaphoraTable {
+    use crate::discourse::{frame_for_sentence_with_roles, SlotRole};
+    let roles = graph.structural_roles();
+    let bridges = crate::analogy::discover_relational_bridges(graph);
+    let is_punct = |t: &str| t == "," || t == ";" || t == ":";
+    let is_entity = |t: &str| {
+        !roles.is_glue(t)
+            && !bridges.is_bridge(t)
+            && !crate::graph::ends_sentence(t)
+            && !is_punct(t)
+            && t.chars().any(|c| c.is_alphanumeric())
+    };
+
+    // Split the stream into sentences (terminators included).
+    let mut sentences: Vec<Vec<String>> = Vec::new();
+    let mut cur: Vec<String> = Vec::new();
+    for tok in tokens {
+        cur.push(tok.clone());
+        if crate::graph::ends_sentence(tok) {
+            sentences.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        sentences.push(cur);
+    }
+
+    let mut profiles: HashMap<String, AnaphoraProfile> = HashMap::new();
+    // The most recent active content entity, carried across adjacent clauses.
+    let mut active: Option<String> = None;
+    for sentence in &sentences {
+        let frame = frame_for_sentence_with_roles(sentence, None, Some(&bridges), Some(&roles));
+        for (i, tok) in sentence.iter().enumerate() {
+            let entry = profiles.entry(tok.clone()).or_default();
+            entry.occurrences += 1;
+            // A capitalised token away from sentence start is a proper noun.
+            if i > 0 && tok.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) {
+                entry.proper_mentions += 1;
+            }
+            // Argument-slot occupancy: the token fills a Subject/Object slot, or
+            // is an emergent Determiner occupying the head of an argument slot
+            // (a short operator standing where a noun phrase would - the
+            // anaphor signature), or directly follows an emergent Glue/Operator
+            // token (e.g. a code operand after `=` / `+` / `(`). A plain
+            // modifier/Adjective does not count.
+            let slot_role = matches!(
+                frame.roles[i],
+                SlotRole::Subject | SlotRole::Object | SlotRole::Determiner
+            );
+            let after_glue = i > 0
+                && roles.is_glue(&sentence[i - 1])
+                && !is_punct(tok)
+                && !crate::graph::ends_sentence(tok);
+            if slot_role || after_glue {
+                entry.slot_occupancies += 1;
+            }
+            if i > 0 && frame.roles[i - 1] == SlotRole::Determiner {
+                entry.determiner_heads += 1;
+            }
+            if let Some(ante) = &active {
+                if ante != tok {
+                    entry.entity_follows += 1;
+                    match mention_kind(ante) {
+                        AntecedentKind::Proper => entry.follows_proper += 1,
+                        AntecedentKind::Common => entry.follows_common += 1,
+                        AntecedentKind::Plural => entry.follows_plural += 1,
+                    }
+                }
+            }
+            if is_entity(tok) {
+                active = Some(tok.clone());
+            }
+        }
+    }
+
+    // Keep only short alphabetic tokens that are not Content Anchors: an anaphor
+    // is short and operator-like (often high-entropy, so it may be Glue), but a
+    // tight-neighbourhood Content Anchor (e.g. a determiner that happens to open
+    // sentences) is not anaphoric.
+    let mut table = AnaphoraTable::new();
+    for (tok, profile) in profiles {
+        let len = tok.chars().count();
+        if len == 0 || len > ANAPHORA_MAX_LEN || !tok.chars().all(|c| c.is_alphabetic()) {
+            continue;
+        }
+        if roles.is_content_anchor(&tok) {
+            continue;
+        }
+        table.insert(tok, profile);
+    }
+    table
 }
 
 /// A 3-slot sentence-local register of the most recent entity mentions.
 ///
-/// `remember` is called for every content token during training; `resolve`
-/// returns the antecedent for a pronoun. Sentence breaks call `reset`, so a
-/// pronoun never resolves across a sentence boundary.
+/// `remember` is called for every content token during the coref pass; `resolve`
+/// returns the antecedent for an emergent anaphor. Compatibility is emergent:
+/// the anaphor's learned antecedent class (proper / common / plural) must match
+/// the candidate slot's mention shape. Sentence breaks call `reset`.
 #[derive(Clone, Debug, Default)]
 pub struct CorefRegister {
     slots: Vec<String>,
     capacity: usize,
+    anaphora: AnaphoraTable,
 }
 
 impl CorefRegister {
@@ -239,7 +502,26 @@ impl CorefRegister {
         Self {
             slots: Vec::with_capacity(Self::CAPACITY),
             capacity: Self::CAPACITY,
+            anaphora: AnaphoraTable::default(),
         }
+    }
+
+    /// A register bound to an emergent anaphora table.
+    pub fn with_anaphora(anaphora: AnaphoraTable) -> Self {
+        Self {
+            slots: Vec::with_capacity(Self::CAPACITY),
+            capacity: Self::CAPACITY,
+            anaphora,
+        }
+    }
+
+    /// Bind an anaphora table (replaces any previous one).
+    pub fn set_anaphora(&mut self, anaphora: AnaphoraTable) {
+        self.anaphora = anaphora;
+    }
+
+    pub fn anaphora(&self) -> &AnaphoraTable {
+        &self.anaphora
     }
 
     pub fn slots(&self) -> &[String] {
@@ -248,7 +530,7 @@ impl CorefRegister {
 
     /// Remember an entity mention (most recent last; oldest evicted past 3).
     pub fn remember(&mut self, entity: &str) {
-        if entity.is_empty() || is_pronoun(entity) {
+        if entity.is_empty() || self.anaphora.is_anaphora(entity) {
             return;
         }
         if let Some(pos) = self.slots.iter().position(|e| e == entity) {
@@ -260,16 +542,21 @@ impl CorefRegister {
         }
     }
 
-    /// Resolve a pronoun to the most recent compatible slot (None if none).
-    pub fn resolve(&self, pronoun: &str) -> Option<&str> {
-        if !is_pronoun(pronoun) {
+    /// Resolve an emergent anaphor to the most recent compatible slot.
+    ///
+    /// Compatibility is distributional: if the anaphor learned an antecedent
+    /// class (`preferred_antecedent`), the most recent slot of that mention
+    /// shape is chosen; otherwise the most recent slot is used as a fallback.
+    pub fn resolve(&self, anaphor: &str) -> Option<&str> {
+        if !self.anaphora.is_anaphora(anaphor) {
             return None;
         }
-        self.slots
-            .iter()
-            .rev()
-            .find(|e| pronoun_matches(pronoun, e))
-            .map(|s| s.as_str())
+        if let Some(kind) = self.anaphora.preferred_antecedent(anaphor) {
+            if let Some(hit) = self.slots.iter().rev().find(|e| mention_kind(e) == kind) {
+                return Some(hit.as_str());
+            }
+        }
+        self.slots.last().map(|s| s.as_str())
     }
 
     /// Sentence break: clear all slots.
@@ -309,28 +596,26 @@ impl ConditionScope {
     }
 }
 
-/// Whether `tok` is a plausible entity mention (a content word long enough to
-/// be a noun, not a pronoun, not a common function word).
+/// Whether `tok` is a plausible entity mention from its shape alone: long
+/// enough to be a noun (>= 3 characters, so short anaphors are excluded), not
+/// a marker, and not a sentence terminator. This is the **graph-free**
+/// structural check - it consults no lexical list. Graph-aware callers use
+/// [`is_content_token_roles`], which additionally rejects tokens that emerged
+/// as high-entropy Glue/Operator nodes.
 pub fn is_content_token(tok: &str) -> bool {
-    if tok.len() < 3 || is_pronoun(tok) || tok.starts_with('#') {
+    if tok.len() < 3 || tok.starts_with('#') || crate::graph::ends_sentence(tok) {
         return false;
     }
-    let is_word = Tokenizer::tokenize(tok)
+    Tokenizer::tokenize(tok)
         .into_iter()
-        .any(|t| matches!(t.kind, TokenKind::Word | TokenKind::Number));
-    if !is_word {
-        return false;
-    }
-    !matches!(
-        tok.to_ascii_lowercase().as_str(),
-        "the" | "and" | "for" | "are" | "was" | "were" | "has" | "have" | "had" | "but" | "not"
-            | "with" | "from" | "this" | "that" | "these" | "those" | "they" | "them" | "their"
-            | "she" | "her" | "him" | "his" | "its" | "you" | "your" | "our" | "can" | "will"
-            | "would" | "could" | "should" | "may" | "might" | "must" | "into" | "over" | "under"
-            | "about" | "then" | "than" | "when" | "where" | "what" | "which" | "who" | "whom"
-            | "why" | "how" | "all" | "any" | "some" | "each" | "every" | "both" | "more"
-            | "most" | "other" | "such" | "only" | "also" | "just" | "very" | "own" | "same"
-    )
+        .any(|t| matches!(t.kind, TokenKind::Word | TokenKind::Number))
+}
+
+/// Role-aware content-token test: structural shape **and** the token is not an
+/// emergent Glue/Operator node. This replaces the former hardcoded function-word
+/// stop list with the graph's own topology (zero surface heuristics).
+pub fn is_content_token_roles(tok: &str, roles: &crate::roles::TokenRoles) -> bool {
+    is_content_token(tok) && !roles.is_glue(tok)
 }
 
 /// If `segment` (a sentence's tokens) opens with a condition connective,
@@ -408,15 +693,60 @@ mod tests {
         assert!(a.hamming_distance(&c) > 1000);
     }
 
+    /// Build an anaphora table entry that qualifies as an Anaphora Node and
+    /// prefers the given antecedent class.
+    fn anaphora_entry(prefers: AntecedentKind) -> AnaphoraProfile {
+        let mut p = AnaphoraProfile {
+            occurrences: 4,
+            slot_occupancies: 4,
+            entity_follows: 4,
+            ..Default::default()
+        };
+        match prefers {
+            AntecedentKind::Proper => p.follows_proper = 3,
+            AntecedentKind::Common => p.follows_common = 3,
+            AntecedentKind::Plural => p.follows_plural = 3,
+        }
+        p
+    }
+
     #[test]
-    fn coref_register_resolves_pronouns_and_resets() {
-        let mut reg = CorefRegister::new();
+    fn emergent_anaphora_profile_qualifies_and_prefers_antecedent() {
+        let proper = anaphora_entry(AntecedentKind::Proper);
+        assert!(proper.is_anaphora());
+        assert_eq!(proper.preferred_antecedent(), Some(AntecedentKind::Proper));
+
+        // A determiner-led noun head is not an anaphor.
+        let mut det = anaphora_entry(AntecedentKind::Common);
+        det.determiner_heads = 4;
+        assert!(!det.is_anaphora());
+
+        // A proper name (non-initial capital) is not an anaphor.
+        let mut name = anaphora_entry(AntecedentKind::Proper);
+        name.proper_mentions = 1;
+        assert!(!name.is_anaphora());
+
+        // A single occurrence cannot be judged anaphoric.
+        let mut once = anaphora_entry(AntecedentKind::Proper);
+        once.occurrences = 1;
+        assert!(!once.is_anaphora());
+    }
+
+    #[test]
+    fn coref_register_resolves_emergent_anaphors_and_resets() {
+        let mut table = AnaphoraTable::new();
+        table.insert("she".into(), anaphora_entry(AntecedentKind::Proper));
+        table.insert("it".into(), anaphora_entry(AntecedentKind::Common));
+        table.insert("they".into(), anaphora_entry(AntecedentKind::Plural));
+        let mut reg = CorefRegister::with_anaphora(table);
         reg.remember("Alice");
         reg.remember("car");
         assert_eq!(reg.resolve("she"), Some("Alice"));
         assert_eq!(reg.resolve("it"), Some("car"));
         reg.remember("bikes");
         assert_eq!(reg.resolve("they"), Some("bikes"));
+        // A token that is not an emergent anaphor never resolves.
+        assert_eq!(reg.resolve("car"), None);
         reg.reset();
         assert_eq!(reg.resolve("she"), None);
     }
@@ -429,3 +759,4 @@ mod tests {
         assert!(!is_condition_opener("the"));
     }
 }
+

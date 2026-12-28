@@ -704,9 +704,11 @@ impl<const WORDS: usize> Engine<WORDS> {
         let Some((i, kind)) = state_idx else {
             return Vec::new();
         };
-        // Nearest content word before the verb is the subject.
+        // Nearest content word before the verb is the subject (emergent roles:
+        // exclude high-entropy Glue/Operator nodes, no lexical list).
+        let roles = self.graph.structural_roles();
         let Some(subj_tok) = working_tokens[..i].iter().rev().find(|t| {
-            crate::subword::is_content_token(t) && !crate::graph::is_negation(t)
+            crate::subword::is_content_token_roles(t, &roles) && !crate::graph::is_negation(t)
         }) else {
             return Vec::new();
         };

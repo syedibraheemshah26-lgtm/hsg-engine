@@ -125,11 +125,21 @@ impl TripleTemplate {
     }
 }
 
-fn is_determiner(tok: &str) -> bool {
-    matches!(
-        tok.to_ascii_lowercase().as_str(),
-        "a" | "an" | "the" | "this" | "that" | "these" | "those" | "my" | "his" | "her" | "its"
-    )
+/// Effective content-word test: uses the emergent role table when a graph is
+/// available (a token is content when it is *not* an emergent Glue/Operator
+/// node), and falls back to the graph-free structural check otherwise.
+fn is_content_eff(roles: Option<&crate::roles::TokenRoles>, tok: &str) -> bool {
+    match roles {
+        Some(r) => !r.is_glue(tok) && !crate::graph::ends_sentence(tok),
+        None => is_content_word(tok),
+    }
+}
+
+/// Effective glue/operator test: a token is an emergent Glue node (high
+/// branching entropy, wide degree). Without a graph there is no topology to
+/// consult, so no token is classified as glue.
+fn is_glue_eff(roles: Option<&crate::roles::TokenRoles>, tok: &str) -> bool {
+    roles.map(|r| r.is_glue(tok)).unwrap_or(false)
 }
 
 /// Classify the tokens of one sentence into a `SyntaxFrame`.
@@ -155,6 +165,18 @@ pub fn frame_for_sentence(
     relation: Option<&str>,
     bridges: Option<&BridgeTable>,
 ) -> SyntaxFrame {
+    frame_for_sentence_with_roles(tokens, relation, bridges, None)
+}
+
+/// As [`frame_for_sentence`], but consults the graph's emergent role table to
+/// decide which tokens are Glue/Operator (determiners / function words) and
+/// which are Content Anchors - no lexical list.
+pub fn frame_for_sentence_with_roles(
+    tokens: &[String],
+    relation: Option<&str>,
+    bridges: Option<&BridgeTable>,
+    emergent: Option<&crate::roles::TokenRoles>,
+) -> SyntaxFrame {
     let n = tokens.len();
     let mut roles = vec![SlotRole::Other; n];
     for (i, tok) in tokens.iter().enumerate() {
@@ -176,6 +198,17 @@ pub fn frame_for_sentence(
         // No relation -> no subject/object structure.
         return SyntaxFrame { roles, count: 1 };
     };
+    // A determiner is an emergent glue/operator token that leads into a content
+    // word (the noun-phrase head) - emergent, no lexical list. Precomputed
+    // because the loop below mutates `roles`.
+    let is_det: Vec<bool> = (0..n)
+        .map(|i| {
+            is_glue_eff(emergent, &tokens[i])
+                && i + 1 < n
+                && roles[i + 1] != SlotRole::Punctuation
+                && is_content_eff(emergent, &tokens[i + 1])
+        })
+        .collect();
     // Last content word after the relation (the object head).
     let last_content = tokens
         .iter()
@@ -184,8 +217,8 @@ pub fn frame_for_sentence(
         .find(|(i, t)| {
             *i != rel_idx
                 && roles[*i] != SlotRole::Punctuation
-                && !is_determiner(t)
-                && is_content_word(t)
+                && !is_det[*i]
+                && is_content_eff(emergent, t)
         })
         .map(|(i, _)| i);
 
@@ -200,11 +233,11 @@ pub fn frame_for_sentence(
             seen_relation = true;
             continue;
         }
-        if is_determiner(tok) {
+        if is_det[i] {
             roles[i] = SlotRole::Determiner;
             continue;
         }
-        if !is_content_word(tok) {
+        if !is_content_eff(emergent, tok) {
             roles[i] = SlotRole::Other;
             continue;
         }
@@ -333,6 +366,7 @@ pub fn extract_discourse_with_bridges<const WORDS: usize>(
     triples: &[Triple],
 ) -> DiscourseModel {
     let mut model = DiscourseModel::new();
+    let emergent = graph.structural_roles();
     // Sentence skeletons: rebuild sentences from the context-node labels, which
     // carry the token sequence of each sentence fragment.
     let mut sentences: Vec<Vec<String>> = Vec::new();
@@ -379,7 +413,8 @@ pub fn extract_discourse_with_bridges<const WORDS: usize>(
         else {
             continue;
         };
-        let frame = frame_for_sentence(&sentence, Some(&triple.relation), Some(&bridges));
+        let frame =
+            frame_for_sentence_with_roles(&sentence, Some(&triple.relation), Some(bridges), Some(&emergent));
         if frame.len() < 3 || frame.roles.len() != sentence.len() {
             continue;
         }
@@ -458,13 +493,26 @@ pub fn generate(model: &DiscourseModel, seed: usize) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// Emergent roles for a small graph where the article `a` branches widely
+    /// enough to emerge as a Glue/Operator node (no lexical list).
+    fn emergent_roles() -> crate::roles::TokenRoles {
+        let g = SparseGraph::<32>::new(31);
+        crate::ingest::ingest_text(
+            &g,
+            "Alice owns a red car. Bob owns a blue bike. Carol owns a green boat.",
+            &crate::ingest::IngestConfig::default(),
+        );
+        crate::roles::TokenRoles::build(&g)
+    }
+
     #[test]
     fn frame_classifies_roles() {
         let toks: Vec<String> = ["Alice", "owns", "a", "red", "car", "."]
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let frame = frame_for_sentence(&toks, Some("owns"), None);
+        let roles = emergent_roles();
+        let frame = frame_for_sentence_with_roles(&toks, Some("owns"), None, Some(&roles));
         assert_eq!(frame.roles[0], SlotRole::Subject);
         assert_eq!(frame.roles[1], SlotRole::Relation);
         assert_eq!(frame.roles[2], SlotRole::Determiner);
@@ -475,19 +523,20 @@ mod tests {
 
     #[test]
     fn determiner_is_never_subject_and_noun_is_never_adjective() {
+        let roles = emergent_roles();
         // A fragment that opens with a determiner must not classify it as SUBJ.
         let toks: Vec<String> = ["a", "red", "car", "."]
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let frame = frame_for_sentence(&toks, None, None);
+        let frame = frame_for_sentence_with_roles(&toks, None, None, Some(&roles));
         assert!(frame.roles.iter().all(|r| *r != SlotRole::Subject));
         // A real sentence: the noun (car) is the object, never an adjective.
         let toks: Vec<String> = ["Alice", "owns", "a", "red", "car", "."]
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let frame = frame_for_sentence(&toks, Some("owns"), None);
+        let frame = frame_for_sentence_with_roles(&toks, Some("owns"), None, Some(&roles));
         assert_eq!(frame.roles[4], SlotRole::Object);
         assert_ne!(frame.roles[4], SlotRole::Adjective);
     }

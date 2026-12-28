@@ -112,6 +112,8 @@ pub fn ingest_tokens<const WORDS: usize>(
 
     // Exclusive-state pass over the full stream (deterministic, after training).
     graph.record_states_from_tokens(tokens);
+    // Emergent coreference post-pass over the full stream.
+    graph.record_coref_from_tokens(tokens);
 
     IngestReport {
         tokens: tokens.len(),
@@ -170,6 +172,8 @@ pub fn ingest_tokens_controlled<const WORDS: usize>(
     // The consumed portion of the stream is the first `done` tokens; run the
     // exclusive-state pass over exactly that prefix.
     graph.record_states_from_tokens(&tokens[..done.min(tokens.len())]);
+    // Emergent coreference post-pass over the consumed prefix.
+    graph.record_coref_from_tokens(&tokens[..done.min(tokens.len())]);
     (
         IngestReport {
             tokens: done,
@@ -288,3 +292,4 @@ mod tests {
 
     }
 }
+
