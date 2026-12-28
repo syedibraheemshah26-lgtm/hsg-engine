@@ -111,11 +111,19 @@ matrix multiplication and backpropagation with:
     and `/api/status` cognitive counters cached with a TTL on a node/edge
     signature (one triple scan feeds both verified triples and the analogy
     index) so polling never re-scans the graph.
-  - 158 tests passing (74 unit + 5 m1 + 8 m2 + 8 m3 + 7 m4 + 6 m5 + 6 m6 +
+  - **Crawl checkpoints & RSS-aware pruning**: long crawls autosave the graph
+    every 25 pages via the streaming writer (no snapshot-in-memory spike), and
+    the memory estimate now covers LSH buckets, both adjacency lists and
+    token/label strings. Between pages, once the footprint (graph + shared
+    subword cache) reaches 90% of `--ram-mb`, the crawl autonomously prunes
+    low-weight edges and cold context nodes (and compacts the LSH index) down
+    to the target before the next fetch. Report counts `checkpoints_written`,
+    `auto_prunes`, `auto_pruned_edges`, `auto_pruned_nodes`.
+  - 162 tests passing (78 unit + 5 m1 + 8 m2 + 8 m3 + 7 m4 + 6 m5 + 6 m6 +
     11 m7 + 11 m8 + 22 m9).
 ## Usage
 ```bash
-cargo test                         # 158 tests
+cargo test                         # 162 tests
 cargo run --release -- --serve --port 8080
 ```
 One-shot CLI demos:
@@ -211,6 +219,9 @@ Safety properties (defaults, all enforced in `src/web.rs`):
 - **Resumable** — frontier JSON (`visited` + `queue`) plus optional corpus
   dir (`<hash>.txt` + `index.tsv`) so the dataset grows across runs.
 - **Read-only** — GET only, no cookies, no script execution, no POST bodies.
+- **Checkpointed & memory-guarded** — autosaves the model every 25 crawled
+  pages and prunes low-weight edges / cold nodes between pages when the
+  footprint reaches 90% of `--ram-mb`.
 
 ## The `hsg` shortcut
 

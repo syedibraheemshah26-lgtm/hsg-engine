@@ -107,6 +107,54 @@ impl<const WORDS: usize> LshIndex<WORDS> {
     pub fn is_empty(&self) -> bool {
         self.tables.iter().all(|t| t.is_empty())
     }
+
+    /// Approximate bytes held by the index, counted from live entries so the
+    /// figure shrinks as pruning reclaims buckets. Used by the graph's memory
+    /// estimate so LSH growth is accounted for alongside nodes and edges.
+    pub fn estimated_bytes(&self) -> u64 {
+        let mut bytes = 0u64;
+        for table in &self.tables {
+            // One bucket header (key + vec header) per live bucket, plus the
+            // node-id slots it holds.
+            bytes += table.len() as u64 * 40;
+            for bucket in table.values() {
+                bytes += bucket.len() as u64 * 4;
+            }
+        }
+        // Per-table bit-position samples.
+        bytes += (self.tables.len() * DEFAULT_SAMPLES) as u64 * 8;
+        bytes
+    }
+
+    /// Drop node ids that are no longer in `live` from every bucket and shrink
+    /// the maps/vectors so the memory is actually reclaimed. Called by pruning
+    /// so removed nodes do not keep occupying LSH memory or producing dead
+    /// candidates.
+    pub fn compact(&mut self, live: &std::collections::HashSet<u32>) -> usize {
+        let mut removed = 0usize;
+        for table in &mut self.tables {
+            table.retain(|_, bucket| {
+                let before = bucket.len();
+                bucket.retain(|id| live.contains(id));
+                removed += before - bucket.len();
+                bucket.shrink_to_fit();
+                !bucket.is_empty()
+            });
+            table.shrink_to_fit();
+        }
+        removed
+    }
+
+    /// Rebuild the index from scratch from `(node_id, vector)` pairs, dropping
+    /// stale duplicates that repeated inserts may have left behind.
+    pub fn rebuild(&mut self, entries: &[(u32, HyperVector<WORDS>)]) {
+        for table in &mut self.tables {
+            table.clear();
+        }
+        for (id, v) in entries {
+            self.insert(*id, v);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -150,5 +198,30 @@ mod tests {
         let v = HyperVector::<16>::from_seed(b"only", 9);
         index.insert(3, &v);
         assert_eq!(index.candidates(&v), vec![3]);
+    }
+
+    #[test]
+    fn compact_drops_dead_ids_and_shrinks_estimate() {
+        let mut index = LshIndex::<32>::new(5);
+        for id in 0..64u32 {
+            let v = HyperVector::<32>::from_seed(format!("v{id}").as_bytes(), 5);
+            index.insert(id, &v);
+        }
+        let before = index.estimated_bytes();
+        let live: std::collections::HashSet<u32> = (0..8u32).collect();
+        let removed = index.compact(&live);
+        assert!(removed > 0, "dead ids must be removed");
+        assert!(index.estimated_bytes() < before, "estimate must shrink");
+        for id in 0..8u32 {
+            let v = HyperVector::<32>::from_seed(format!("v{id}").as_bytes(), 5);
+            assert_eq!(index.candidates(&v), vec![id]);
+        }
+        for id in 8..64u32 {
+            let v = HyperVector::<32>::from_seed(format!("v{id}").as_bytes(), 5);
+            assert!(
+                !index.candidates(&v).contains(&id),
+                "dead id {id} must not resurface"
+            );
+        }
     }
 }

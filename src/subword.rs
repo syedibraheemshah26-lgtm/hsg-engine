@@ -62,6 +62,32 @@ fn cache_insert<const WORDS: usize>(token: &str, v: &HyperVector<WORDS>) {
     inner.insert(token.to_string(), Arc::new(v.words.to_vec()));
 }
 
+/// Approximate bytes held by the memoized subword vectors (all widths): token
+/// string + `Arc<Vec<u64>>` + hash-entry overhead. Part of the process's real
+/// memory footprint, so the memory estimate includes it.
+pub fn cache_bytes() -> u64 {
+    let outer = subword_cache();
+    let mut bytes = 0u64;
+    for entry in outer.iter() {
+        let inner = entry.value();
+        bytes += inner.capacity() as u64 * 48;
+        for e in inner.iter() {
+            bytes += e.key().len() as u64 + 16 + e.value().len() as u64 * 8 + 32;
+        }
+    }
+    bytes
+}
+
+/// Approximate bytes per token node: the token string heap plus fixed overhead.
+pub fn token_string_bytes(token: &str) -> u64 {
+    token.len() as u64 + 24
+}
+
+/// Approximate bytes per node label string.
+pub fn label_string_bytes(label: &str) -> u64 {
+    label.len() as u64 + 24
+}
+
 /// Character n-grams of `token`, padded with `^`/`$` boundaries.
 /// Non-alphabetic tokens and tokens shorter than `NGRAM_SIZE` yield no n-grams.
 pub fn char_ngrams(token: &str) -> Vec<String> {

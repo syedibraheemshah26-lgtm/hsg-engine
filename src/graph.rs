@@ -7,7 +7,9 @@
 
 use crate::hypervector::HyperVector;
 use crate::lsh::LshIndex;
-use crate::memory::{bytes_per_edge, bytes_per_node};
+use crate::memory::{
+    bytes_per_adj_entry, bytes_per_edge, bytes_per_node, bytes_per_string_overhead,
+};
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use parking_lot::RwLock;
@@ -730,10 +732,30 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
             .unwrap_or(false)
     }
 
-    /// Rough active-graph memory estimate in bytes.
+    /// Rough active-graph memory estimate in bytes. Covers everything the
+    /// graph owns and pruning can reclaim: node vectors, edges, both adjacency
+    /// lists, the LSH bucket index, and the token/label strings. The shared
+    /// subword memo cache is process-wide, not graph-owned, so it is reported
+    /// separately by `crate::subword::cache_bytes()` and folded into the
+    /// process footprint used by the autonomous crawl memory guard.
     pub fn estimated_bytes(&self) -> u64 {
-        (self.nodes.len() as u64) * bytes_per_node::<WORDS>()
-            + (self.edges.len() as u64) * bytes_per_edge()
+        let nodes = (self.nodes.len() as u64) * bytes_per_node::<WORDS>();
+        let edges = (self.edges.len() as u64) * bytes_per_edge();
+        // Every edge appears in both the out- and in-adjacency lists.
+        let adjacency = (self.edges.len() as u64) * 2 * bytes_per_adj_entry();
+        // LSH buckets hold node-id vectors that grow with the node count.
+        let lsh = self.lsh.read().estimated_bytes();
+        // Token and label strings live on the heap alongside the nodes.
+        let mut strings = 0u64;
+        for n in self.nodes.iter() {
+            if let Some(t) = &n.token {
+                strings += t.len() as u64 + bytes_per_string_overhead();
+            }
+            if let Some(l) = &n.label {
+                strings += l.len() as u64 + bytes_per_string_overhead();
+            }
+        }
+        nodes + edges + adjacency + lsh + strings
     }
 
     pub fn tick(&self) -> u64 {
@@ -1139,9 +1161,13 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
     ///
     /// Returns `(edges_removed, nodes_removed)`.
     pub fn prune(&self, target_bytes: u64) -> (usize, usize) {
-        if self.estimated_bytes() <= target_bytes {
+        let mut estimate = self.estimated_bytes();
+        if estimate <= target_bytes {
             return (0, 0);
         }
+        let edge_bytes = bytes_per_edge() + 2 * bytes_per_adj_entry();
+        let node_bytes = bytes_per_node::<WORDS>();
+        let str_overhead = bytes_per_string_overhead();
         // Deterministic ordering: weakest weight first, then oldest edge.
         let mut all_edges: Vec<(NodeId, NodeId, EdgeType, u32)> = self
             .edges
@@ -1155,40 +1181,56 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
 
         let mut edges_removed = 0usize;
         for (from, to, et, _) in all_edges {
-            if self.estimated_bytes() <= target_bytes {
+            if estimate <= target_bytes {
                 break;
             }
             if self.remove_edge(from, to, et) {
                 edges_removed += 1;
+                estimate = estimate.saturating_sub(edge_bytes);
             }
         }
 
         // Still over budget: drop the lowest-activation context nodes.
         let mut nodes_removed = 0usize;
-        if self.estimated_bytes() > target_bytes {
-            let mut candidates: Vec<(u32, u64, NodeId, u8)> = self
+        if estimate > target_bytes {
+            let mut candidates: Vec<(u32, u64, NodeId, u8, u64)> = self
                 .nodes
                 .iter()
                 .map(|n| {
+                    let mut bytes = node_bytes;
+                    if let Some(t) = &n.token {
+                        bytes += t.len() as u64 + str_overhead;
+                    }
+                    if let Some(l) = &n.label {
+                        bytes += l.len() as u64 + str_overhead;
+                    }
                     (
                         n.activation.load(Ordering::Relaxed),
                         n.last_touch.load(Ordering::Relaxed),
                         *n.key(),
                         n.depth,
+                        bytes,
                     )
                 })
                 .collect();
             // Never evict depth-0 token nodes (they carry the vocabulary).
-            candidates.retain(|&(_, _, _, depth)| depth > 0);
-            candidates.sort_by_key(|&(act, touch, id, _)| (act, touch, id));
-            for (_, _, id, _) in candidates {
-                if self.estimated_bytes() <= target_bytes {
+            candidates.retain(|&(_, _, _, depth, _)| depth > 0);
+            candidates.sort_by_key(|&(act, touch, id, _, _)| (act, touch, id));
+            for (_, _, id, _, bytes) in candidates {
+                if estimate <= target_bytes {
                     break;
                 }
                 if self.remove_node(id) {
                     nodes_removed += 1;
+                    estimate = estimate.saturating_sub(bytes);
                 }
             }
+        }
+        // Drop pruned node ids from the LSH buckets so the index shrinks with
+        // the graph and no longer yields candidates for dead nodes.
+        if nodes_removed > 0 {
+            let live: std::collections::HashSet<u32> = self.nodes.iter().map(|n| n.id).collect();
+            self.lsh.write().compact(&live);
         }
         (edges_removed, nodes_removed)
     }

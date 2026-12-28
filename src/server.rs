@@ -424,6 +424,10 @@ struct CrawlResponse {
     elapsed_ms: u128,
     nodes: usize,
     edges: usize,
+    checkpoints_written: usize,
+    auto_prunes: usize,
+    auto_pruned_edges: usize,
+    auto_pruned_nodes: usize,
 }
 
 #[derive(Deserialize)]
@@ -848,11 +852,17 @@ async fn crawl_endpoint<const WORDS: usize>(
     Json(req): Json<CrawlRequest>,
 ) -> Result<Json<CrawlResponse>, (StatusCode, String)> {
     bump(&state);
-    let cfg = crawl_config_from(req);
+    let mut cfg = crawl_config_from(req);
+    cfg.memory_ceiling_bytes = state.monitor.ceiling();
     let engine = state.engine();
-    let report = tokio::task::spawn_blocking(move || crate::web::crawl(&engine.graph, &cfg))
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("crawl join error: {e}")))?;
+    let st = state.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        let checkpoint = || st.autosave_current();
+        let checkpoint: &dyn Fn() = &checkpoint;
+        crate::web::crawl_with(&engine.graph, &cfg, None, Some(checkpoint))
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("crawl join error: {e}")))?;
     Ok(Json(CrawlResponse {
         pages_fetched: report.pages_fetched,
         pages_skipped: report.pages_skipped,
@@ -867,6 +877,10 @@ async fn crawl_endpoint<const WORDS: usize>(
         elapsed_ms: report.elapsed_ms,
         nodes: state.engine().graph.node_count(),
         edges: state.engine().graph.edge_count(),
+        checkpoints_written: report.checkpoints_written,
+        auto_prunes: report.auto_prunes,
+        auto_pruned_edges: report.auto_pruned_edges,
+        auto_pruned_nodes: report.auto_pruned_nodes,
     }))
 }
 // ---------------------------------------------------------------------------
@@ -1192,7 +1206,10 @@ async fn crawl_start<const WORDS: usize>(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     bump(&state);
     job_guard(&state)?;
-    let cfg = crawl_config_from(req);
+    let mut cfg = crawl_config_from(req);
+    // Bound crawl growth by the configured RAM ceiling: prune autonomously
+    // between pages once the graph reaches 90% of it.
+    cfg.memory_ceiling_bytes = state.monitor.ceiling();
     let job = Arc::new(Job::new("crawl", format!("crawling up to {} pages", cfg.max_pages)));
     job.ctl.set_total(cfg.max_pages as u64);
     *state.job.lock() = Some(job.clone());
@@ -1200,7 +1217,9 @@ async fn crawl_start<const WORDS: usize>(
     let st = state.clone();
     let job2 = job.clone();
     tokio::task::spawn_blocking(move || {
-        let report = crate::web::crawl_controlled(&engine.graph, &cfg, Some(&job2.ctl));
+        let checkpoint = || st.autosave_current();
+        let checkpoint: &dyn Fn() = &checkpoint;
+        let report = crate::web::crawl_with(&engine.graph, &cfg, Some(&job2.ctl), Some(checkpoint));
         *job2.result.lock() = Some(serde_json::json!({
             "pages_fetched": report.pages_fetched,
             "pages_failed": report.pages_failed,
@@ -1210,6 +1229,10 @@ async fn crawl_start<const WORDS: usize>(
             "visited_total": report.visited_total,
             "frontier_remaining": report.frontier_remaining,
             "stopped_reason": report.stopped_reason,
+            "checkpoints_written": report.checkpoints_written,
+            "auto_prunes": report.auto_prunes,
+            "auto_pruned_edges": report.auto_pruned_edges,
+            "auto_pruned_nodes": report.auto_pruned_nodes,
             "nodes": engine.graph.node_count(),
             "edges": engine.graph.edge_count(),
         }));

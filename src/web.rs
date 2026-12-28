@@ -39,6 +39,15 @@ pub struct CrawlConfig {
     pub frontier_path: Option<PathBuf>,
     pub corpus_dir: Option<PathBuf>,
     pub max_consecutive_failures: usize,
+    /// Persist the graph (via the callback supplied to `crawl_with`) every N
+    /// fetched pages so a long crawl is continuously checkpointed on disk.
+    pub checkpoint_every_pages: usize,
+    /// Memory ceiling (bytes) used for autonomous pruning between pages; `0`
+    /// disables it. When the graph's memory estimate reaches
+    /// `PRUNE_HIGH_WATER_PERMILLE` of this, the crawl prunes down to
+    /// `prune_target_permille` of the ceiling before the next page.
+    pub memory_ceiling_bytes: u64,
+    pub prune_target_permille: u32,
 }
 impl Default for CrawlConfig {
     fn default() -> Self {
@@ -56,6 +65,9 @@ impl Default for CrawlConfig {
             frontier_path: None,
             corpus_dir: None,
             max_consecutive_failures: 5,
+            checkpoint_every_pages: 25,
+            memory_ceiling_bytes: 0,
+            prune_target_permille: 800,
         }
     }
 }
@@ -72,6 +84,13 @@ pub struct CrawlReport {
     pub visited_total: usize,
     pub frontier_remaining: usize,
     pub stopped_reason: String,
+    /// Number of on-disk graph checkpoints written during the run.
+    pub checkpoints_written: usize,
+    /// Number of autonomous prunes performed between pages.
+    pub auto_prunes: usize,
+    /// Edges / nodes dropped by those autonomous prunes.
+    pub auto_pruned_edges: usize,
+    pub auto_pruned_nodes: usize,
 }
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 struct Frontier {
@@ -623,6 +642,46 @@ pub fn crawl_controlled<const WORDS: usize>(
     cfg: &CrawlConfig,
     ctl: Option<&crate::job::Control>,
 ) -> CrawlReport {
+    crawl_with(graph, cfg, ctl, None)
+}
+
+/// Between-pages memory guard. When the process footprint (graph estimate plus
+/// the shared subword cache, which pruning cannot reclaim) reaches 90% of
+/// `cfg.memory_ceiling_bytes`, prune the graph down to
+/// `cfg.prune_target_permille` of the ceiling. Returns `Some((edges, nodes))`
+/// when a prune ran, `None` otherwise.
+pub fn prune_if_over_high_water<const WORDS: usize>(
+    graph: &SparseGraph<WORDS>,
+    cfg: &CrawlConfig,
+) -> Option<(usize, usize)> {
+    if cfg.memory_ceiling_bytes == 0 {
+        return None;
+    }
+    let used = graph.estimated_bytes() + crate::subword::cache_bytes();
+    if !crate::memory::over_high_water(
+        used,
+        cfg.memory_ceiling_bytes,
+        crate::memory::PRUNE_HIGH_WATER_PERMILLE,
+    ) {
+        return None;
+    }
+    let target =
+        cfg.memory_ceiling_bytes * cfg.prune_target_permille.min(1000) as u64 / 1000;
+    Some(graph.prune(target))
+}
+
+/// Full-featured crawl entry point. In addition to pause/stop control it accepts
+/// `on_checkpoint`, invoked every `cfg.checkpoint_every_pages` fetched pages so
+/// the caller can persist the graph to disk incrementally. Between pages, if
+/// the graph's memory estimate reaches 90% of `cfg.memory_ceiling_bytes`, the
+/// crawl autonomously prunes low-weight edges / cold nodes down to the target
+/// before fetching the next page.
+pub fn crawl_with<const WORDS: usize>(
+    graph: &SparseGraph<WORDS>,
+    cfg: &CrawlConfig,
+    ctl: Option<&crate::job::Control>,
+    on_checkpoint: Option<&dyn Fn()>,
+) -> CrawlReport {
     let started = Instant::now();
     let mut report = CrawlReport::default();
     let ua_token = cfg
@@ -755,6 +814,25 @@ pub fn crawl_controlled<const WORDS: usize>(
                             depth: item.depth + 1,
                         });
                         report.links_queued += 1;
+                    }
+                }
+                // Autonomous memory guard: prune low-weight edges / cold nodes
+                // once the process footprint reaches 90% of the configured
+                // ceiling, so a long crawl stays bounded without an external
+                // trigger.
+                if let Some((e, n)) = prune_if_over_high_water(graph, cfg) {
+                    report.auto_prunes += 1;
+                    report.auto_pruned_edges += e;
+                    report.auto_pruned_nodes += n;
+                }
+                // Streaming checkpoint every N pages: the callback persists the
+                // graph to disk without building a full snapshot in memory.
+                if let Some(cb) = on_checkpoint {
+                    if cfg.checkpoint_every_pages > 0
+                        && pages_done % cfg.checkpoint_every_pages == 0
+                    {
+                        cb();
+                        report.checkpoints_written += 1;
                     }
                 }
             }
@@ -966,5 +1044,63 @@ mod tests {
         let base = Url::parse("https://en.wikipedia.org/wiki/Science").unwrap();
         let links = extract_links(html, &base, &["en.wikipedia.org".to_string()]);
         assert_eq!(links, vec!["https://en.wikipedia.org/wiki/Physics".to_string()]);
+    }
+
+    #[test]
+    fn high_water_guard_prunes_only_when_ceiling_is_approached() {
+        use crate::graph::SparseGraph;
+        use crate::ingest::{ingest_text, IngestConfig};
+        let graph = SparseGraph::<32>::new(11);
+        let text = (0..80)
+            .map(|i| format!("Alice owns a red car number {i}. Bob owns a blue bike {i}."))
+            .collect::<Vec<_>>()
+            .join(" ");
+        ingest_text(&graph, &text, &IngestConfig::default());
+        let before = graph.estimated_bytes();
+        assert!(before > 0);
+        // Ceiling far above current footprint: guard stays idle.
+        let idle = CrawlConfig {
+            memory_ceiling_bytes: before * 10,
+            ..Default::default()
+        };
+        assert!(prune_if_over_high_water(&graph, &idle).is_none());
+        assert_eq!(graph.estimated_bytes(), before);
+        // Ceiling at 50% of the footprint: guard prunes down to target.
+        let tight = CrawlConfig {
+            memory_ceiling_bytes: before / 2,
+            prune_target_permille: 400,
+            ..Default::default()
+        };
+        let (edges, nodes) = prune_if_over_high_water(&graph, &tight).expect("must prune");
+        assert!(edges > 0 || nodes > 0);
+        assert!(graph.estimated_bytes() <= before / 2);
+        // Zero ceiling disables the guard entirely.
+        let off = CrawlConfig {
+            memory_ceiling_bytes: 0,
+            ..Default::default()
+        };
+        assert!(prune_if_over_high_water(&graph, &off).is_none());
+    }
+
+    #[test]
+    fn estimated_bytes_includes_lsh_and_strings() {
+        use crate::graph::SparseGraph;
+        use crate::ingest::{ingest_text, IngestConfig};
+        let graph = SparseGraph::<32>::new(13);
+        let empty = graph.estimated_bytes();
+        ingest_text(
+            &graph,
+            "the quick brown fox jumps over the lazy dog. the quick brown fox sleeps.",
+            &IngestConfig::default(),
+        );
+        let full = graph.estimated_bytes();
+        // More than nodes+edges: LSH buckets, adjacency lists and strings are counted.
+        let nodes_edges_only = graph.node_count() as u64 * (32 * 8 + 96)
+            + graph.edge_count() as u64 * 72;
+        assert!(
+            full > nodes_edges_only,
+            "estimate must include LSH/adjacency/strings: {full} vs {nodes_edges_only}"
+        );
+        assert!(full > empty);
     }
 }

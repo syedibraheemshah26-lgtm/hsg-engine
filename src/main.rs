@@ -223,7 +223,7 @@ fn run<const WORDS: usize>(args: &Args, cfg: &ThinkConfig) {
         );
     }
     if args.crawl {
-        use hsg_engine::web::{crawl, CrawlConfig, DEFAULT_HOSTS, DEFAULT_SEEDS};
+        use hsg_engine::web::{CrawlConfig, DEFAULT_HOSTS, DEFAULT_SEEDS};
         let cfg = CrawlConfig {
             seeds: args
                 .crawl_seeds
@@ -240,11 +240,18 @@ fn run<const WORDS: usize>(args: &Args, cfg: &ThinkConfig) {
             delay_ms: args.crawl_delay_ms,
             frontier_path: args.crawl_state.clone(),
             corpus_dir: args.corpus_dir.clone(),
+            memory_ceiling_bytes: monitor.ceiling(),
             ..Default::default()
         };
-        let report = crawl(&engine.graph, &cfg);
+        let checkpoint = || {
+            if let Some(save) = &args.save {
+                let _ = save_hsg(&engine.graph, save, "crawl-checkpoint");
+            }
+        };
+        let checkpoint: &dyn Fn() = &checkpoint;
+        let report = hsg_engine::web::crawl_with(&engine.graph, &cfg, None, Some(checkpoint));
         eprintln!(
-            "crawl: {} pages fetched, {} skipped, {} failed, {} robots-blocked; {} links queued; {} bytes; {} tokens ingested; frontier {} visited / {} remaining; stopped: {} ({} ms)",
+            "crawl: {} pages fetched, {} skipped, {} failed, {} robots-blocked; {} links queued; {} bytes; {} tokens ingested; frontier {} visited / {} remaining; stopped: {} ({} ms); checkpoints {}; auto-prunes {} (-{} edges / -{} nodes)",
             report.pages_fetched,
             report.pages_skipped,
             report.pages_failed,
@@ -255,7 +262,11 @@ fn run<const WORDS: usize>(args: &Args, cfg: &ThinkConfig) {
             report.visited_total,
             report.frontier_remaining,
             report.stopped_reason,
-            report.elapsed_ms
+            report.elapsed_ms,
+            report.checkpoints_written,
+            report.auto_prunes,
+            report.auto_pruned_edges,
+            report.auto_pruned_nodes
         );
     }
     if args.consolidate {

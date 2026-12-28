@@ -24,6 +24,25 @@ pub fn bytes_per_edge() -> u64 {
     72
 }
 
+/// Approximate bytes per adjacency-list entry (`(NodeId, EdgeType, Horizon)`).
+/// Every edge is listed once in `out_edges` and once in `in_edges`.
+pub fn bytes_per_adj_entry() -> u64 {
+    16
+}
+
+/// Heap overhead of one interned string (token or label) beyond its bytes.
+pub fn bytes_per_string_overhead() -> u64 {
+    24
+}
+
+/// Fraction (permille) of the ceiling at which autonomous pruning triggers.
+pub const PRUNE_HIGH_WATER_PERMILLE: u32 = 900;
+
+/// True when `used` bytes are at/above `permille` of `ceiling` (integer only).
+pub fn over_high_water(used: u64, ceiling: u64, permille: u32) -> bool {
+    ceiling > 0 && used.saturating_mul(1000) >= ceiling.saturating_mul(permille as u64)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RamCeiling {
     Mb256,
@@ -128,5 +147,17 @@ mod tests {
         let rss = m.sample_rss();
         // Any running process has a non-zero RSS on every supported OS.
         assert!(rss > 0);
+    }
+
+    #[test]
+    fn high_water_triggers_at_ninety_percent() {
+        let ceiling = 1000u64;
+        assert!(!over_high_water(899, ceiling, PRUNE_HIGH_WATER_PERMILLE));
+        assert!(over_high_water(900, ceiling, PRUNE_HIGH_WATER_PERMILLE));
+        assert!(over_high_water(1000, ceiling, PRUNE_HIGH_WATER_PERMILLE));
+        // Zero ceiling disables the guard (used when pruning is off).
+        assert!(!over_high_water(500, 0, PRUNE_HIGH_WATER_PERMILLE));
+        // Saturating arithmetic must not overflow on absurd inputs.
+        assert!(over_high_water(u64::MAX / 2, u64::MAX / 3, PRUNE_HIGH_WATER_PERMILLE));
     }
 }
