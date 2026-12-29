@@ -117,6 +117,10 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
     pub fn consolidate_concepts(&self, max_depth: u8) -> ConsolidationReport {
         let mut report = ConsolidationReport::default();
         let max_depth = max_depth.clamp(2, 4);
+        // Consolidation is an explicit graph operation: refresh the emergent
+        // role table so it reflects the current topology regardless of the
+        // page-crawl delta cache in `structural_roles()`.
+        self.refresh_structural_roles();
         // Relation-role concepts first: entities that share a topology-discovered
         // relation become a depth-2 super-node (`rel-subj[...]` / `rel-obj[...]`).
         let rel_created = self.consolidate_relations();
@@ -154,12 +158,19 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
     ) -> usize {
         // 1. Collect candidate nodes at this depth and their signatures.
         let mut candidates: Vec<(NodeId, HashSet<NodeId>)> = Vec::new();
-        for n in self.nodes.iter() {
-            if n.depth == source_depth {
-                let sig = self.signature(n.id);
-                if sig.len() >= MIN_SIGNATURE_SIZE {
-                    candidates.push((n.id, sig));
-                }
+        // Snapshot ids first: `signature` re-enters `nodes`/`out_edges`/
+        // `in_edges`, which deadlocks if a writer parks on the shard whose
+        // iterator guard we would still hold.
+        let source_ids: Vec<NodeId> = self
+            .nodes
+            .iter()
+            .filter(|n| n.depth == source_depth)
+            .map(|n| n.id)
+            .collect();
+        for id in source_ids {
+            let sig = self.signature(id);
+            if sig.len() >= MIN_SIGNATURE_SIZE {
+                candidates.push((id, sig));
             }
         }
         if candidates.len() < 2 {

@@ -96,16 +96,25 @@ pub struct AppState<const WORDS: usize> {
     /// Autosave the open model to `models_dir` when a job finishes.
     pub autosave: std::sync::atomic::AtomicBool,
     /// Cached cognitive counters (`verified_triples`, `syntax_frames`,
-    /// `analogy_patterns`) keyed by graph size and refreshed at most once per
-    /// `COGNITIVE_CACHE_TTL`. Polls (WS every 750 ms, `/api/status` every 3 s)
-    /// therefore never re-scan the graph, and training that bumps the epoch on
-    /// every sentence no longer invalidates the cache on each poll.
+    /// `analogy_patterns`) keyed by graph size and refreshed asynchronously at
+    /// most once per `COGNITIVE_CACHE_TTL`. Polls (WS every 750 ms,
+    /// `/api/status` every 3 s) read this atomically in O(1) and never scan the
+    /// graph; a refresh runs on a blocking thread guarded by `cognitive_in_flight`.
     cognitive_cache: parking_lot::Mutex<Option<(CognitiveSignature, std::time::Instant, CognitiveCounters)>>,
+    /// Latest counter values as packed atomics, so the hot poll paths
+    /// (`/api/status`, `/ws`) read them without taking any lock.
+    cog_verified: AtomicU64,
+    cog_frames: AtomicU64,
+    cog_patterns: AtomicU64,
+    /// Single-flight guard: true while one background refresh is computing, so
+    /// concurrent polls never spawn more than one telemetry scan.
+    cognitive_in_flight: std::sync::atomic::AtomicBool,
 }
 
-/// How long a computed cognitive-counter snapshot is served before the next
-/// full-graph scan. Telemetry is a coarse health signal, not a fact source.
-const COGNITIVE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+/// Cooldown between asynchronous telemetry refreshes. A poll that arrives
+/// while the last snapshot is younger than this returns the cached value, so
+/// telemetry scans at most once per cooldown (and never blocks a poll).
+const COGNITIVE_REFRESH_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Cheap signature of graph size used to invalidate the cognitive cache when
 /// the graph grows or is swapped for another model.
@@ -167,32 +176,99 @@ impl<const WORDS: usize> AppState<WORDS> {
             job: parking_lot::Mutex::new(None),
             autosave: std::sync::atomic::AtomicBool::new(true),
             cognitive_cache: parking_lot::Mutex::new(None),
+            cog_verified: AtomicU64::new(0),
+            cog_frames: AtomicU64::new(0),
+            cog_patterns: AtomicU64::new(0),
+            cognitive_in_flight: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
-    /// Cognitive counters for the current graph, cached until the graph's
-    /// size/epoch signature changes. Computes:
-    ///  - `verified_triples`: active (non-superseded) Observed triples
-    ///  - `syntax_frames`: unique grammatical templates in the discourse model
-    ///  - `analogy_patterns`: transformation vectors in the analogy index
-    fn cognitive_counters(&self) -> CognitiveCounters {
-        let engine = self.engine();
-        let g = &engine.graph;
-        let sig = CognitiveSignature {
-            nodes: g.node_count(),
-            edges: g.edge_count(),
-        };
-        if let Some((cached_sig, computed_at, counters)) = *self.cognitive_cache.lock() {
-            // An unchanged graph cannot change the counters, so serve the cached
-            // value forever while idle. A growing graph (training) is rescanned
-            // at most once per TTL rather than on every poll.
-            if cached_sig == sig || computed_at.elapsed() < COGNITIVE_CACHE_TTL {
-                return counters;
-            }
+    /// Latest cached cognitive counters (`verified_triples`, `syntax_frames`,
+    /// `analogy_patterns`), read in O(1) from atomics. Never scans the graph.
+    ///
+    /// If the cache is stale (graph changed and the last compute is older than
+    /// the cooldown), a single background refresh is scheduled via
+    /// `spawn_blocking`, guarded by an `AtomicBool` single-flight flag so at
+    /// most one thread ever recomputes telemetry. This method must be called
+    /// from within a Tokio runtime (the poll handlers and WS loop are).
+    fn cognitive_counters(self: &Arc<Self>) -> CognitiveCounters {
+        self.maybe_spawn_cognitive_refresh();
+        CognitiveCounters {
+            verified_triples: self.cog_verified.load(Ordering::Relaxed) as usize,
+            syntax_frames: self.cog_frames.load(Ordering::Relaxed) as usize,
+            analogy_patterns: self.cog_patterns.load(Ordering::Relaxed) as usize,
         }
-        let counters = compute_cognitive_counters(g);
-        *self.cognitive_cache.lock() = Some((sig, std::time::Instant::now(), counters));
-        counters
+    }
+
+    /// Schedule a background telemetry refresh if the cached snapshot is stale
+    /// and no refresh is already running. Cheap and non-blocking: returns
+    /// immediately in all cases.
+    fn maybe_spawn_cognitive_refresh(self: &Arc<Self>) {
+        // While a train/crawl job is writing to the graph, skip telemetry
+        // refreshes: a full-graph scan would contend for shard locks with
+        // ingest and only slow the job down. The job invalidates the cache on
+        // completion so the next poll recomputes.
+        if job_active(self) {
+            return;
+        }
+        // While a train/crawl job is writing to the graph, skip telemetry
+        // refreshes: a full-graph scan would contend for shard locks with
+        // ingest and, being far more expensive than the incremental ingest
+        // work, only slows the job down. The job invalidates the cache on
+        // completion so the next poll recomputes.
+        if job_active(self) {
+            return;
+        }
+        let engine = self.engine();
+        let sig = CognitiveSignature {
+            nodes: engine.graph.node_count(),
+            edges: engine.graph.edge_count(),
+        };
+        let due = {
+            let guard = self.cognitive_cache.lock();
+            match guard.as_ref() {
+                // Unchanged graph: counters cannot change, serve cached forever.
+                Some((cached_sig, _, _)) if *cached_sig == sig => false,
+                // Still inside the cooldown: serve stale, do not recompute.
+                Some((_, computed_at, _)) if computed_at.elapsed() < COGNITIVE_REFRESH_COOLDOWN => {
+                    false
+                }
+                _ => true,
+            }
+        };
+        if !due {
+            return;
+        }
+        // Single-flight: only one background compute may run at a time.
+        if self
+            .cognitive_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        // `cognitive_counters` is only called from Tokio handlers/loops, so a
+        // runtime is current here. If not (e.g. a plain unit test), skip the
+        // spawn and release the flag so the next poll retries.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.cognitive_in_flight.store(false, Ordering::Release);
+            return;
+        };
+        let state = Arc::clone(self);
+        handle.spawn_blocking(move || {
+            let engine = state.engine();
+            let sig = CognitiveSignature {
+                nodes: engine.graph.node_count(),
+                edges: engine.graph.edge_count(),
+            };
+            let counters = compute_cognitive_counters(&engine.graph);
+            state.cog_verified.store(counters.verified_triples as u64, Ordering::Relaxed);
+            state.cog_frames.store(counters.syntax_frames as u64, Ordering::Relaxed);
+            state.cog_patterns.store(counters.analogy_patterns as u64, Ordering::Relaxed);
+            *state.cognitive_cache.lock() =
+                Some((sig, std::time::Instant::now(), counters));
+            state.cognitive_in_flight.store(false, Ordering::Release);
+        });
     }
 
     pub fn with_models_dir(mut self, dir: impl Into<PathBuf>) -> Self {
@@ -213,6 +289,17 @@ impl<const WORDS: usize> AppState<WORDS> {
     /// Swap in a newly loaded graph (used by `/api/load`).
     pub fn replace_engine(&self, graph: crate::graph::SparseGraph<WORDS>) {
         *self.engine.write() = Arc::new(Engine { graph });
+        *self.cognitive_cache.lock() = None;
+        // A different model has different counters; clear the cached atomics so
+        // polls show zeros until the next background refresh fills them in.
+        self.cog_verified.store(0, Ordering::Relaxed);
+        self.cog_frames.store(0, Ordering::Relaxed);
+        self.cog_patterns.store(0, Ordering::Relaxed);
+    }
+
+    /// Mark the telemetry snapshot stale so the next poll schedules a single
+    /// background refresh (used on job completion). Non-blocking.
+    pub fn invalidate_cognitive_cache(&self) {
         *self.cognitive_cache.lock() = None;
     }
 
@@ -653,10 +740,15 @@ async fn think<const WORDS: usize>(
 /// associations and report its stage plus a simulated dense equivalent.
 async fn standing<const WORDS: usize>(
     State(state): State<Arc<AppState<WORDS>>>,
-) -> Json<crate::standing::StandingReport> {
+) -> Result<Json<crate::standing::StandingReport>, (StatusCode, String)> {
     bump(&state);
     let engine = state.engine();
-    Json(crate::standing::measure(&engine))
+    // `measure` walks the whole graph and runs recall probes; keep it off the
+    // Tokio worker threads.
+    let report = tokio::task::spawn_blocking(move || crate::standing::measure(&engine))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("standing join error: {e}")))?;
+    Ok(Json(report))
 }
 
 async fn analogy<const WORDS: usize>(
@@ -675,97 +767,124 @@ async fn analogy<const WORDS: usize>(
 async fn analogy_index<const WORDS: usize>(
     State(state): State<Arc<AppState<WORDS>>>,
     Json(req): Json<AnalogyIndexRequest>,
-) -> Json<serde_json::Value> {
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     bump(&state);
     let engine = state.engine();
-    let idx = AnalogyIndex::<WORDS>::from_graph(&engine.graph, req.max_triples.unwrap_or(64));
-    let meta_transforms = idx.meta_len();
-    if let Some(meta_source) = req.meta_source {
-        return match idx.predict_meta(&engine.graph, &meta_source) {
-            Some(p) => Json(serde_json::json!({
+    // Building the index + predicting walks the whole graph; run it off the
+    // Tokio worker threads.
+    let body = tokio::task::spawn_blocking(move || {
+        let idx = AnalogyIndex::<WORDS>::from_graph(&engine.graph, req.max_triples.unwrap_or(64));
+        let meta_transforms = idx.meta_len();
+        if let Some(meta_source) = req.meta_source {
+            return match idx.predict_meta(&engine.graph, &meta_source) {
+                Some(p) => serde_json::json!({
+                    "answer": p.answer,
+                    "distance": p.distance,
+                    "confidence_permille": p.confidence_permille,
+                    "provenance": "INFERRED_META_ANALOGY",
+                    "basis": { "a": p.basis.0, "b": p.basis.1 },
+                    "transforms": idx.len(),
+                    "meta_transforms": meta_transforms,
+                }),
+                None => serde_json::json!({
+                    "answer": serde_json::Value::Null,
+                    "provenance": "NONE",
+                    "transforms": idx.len(),
+                    "meta_transforms": meta_transforms,
+                }),
+            };
+        }
+        let source = req.source.unwrap_or_default();
+        match idx.predict(&engine.graph, &source) {
+            Some(p) => serde_json::json!({
                 "answer": p.answer,
                 "distance": p.distance,
                 "confidence_permille": p.confidence_permille,
-                "provenance": "INFERRED_META_ANALOGY",
+                "provenance": "INFERRED_ANALOGY",
                 "basis": { "a": p.basis.0, "b": p.basis.1 },
                 "transforms": idx.len(),
                 "meta_transforms": meta_transforms,
-            })),
-            None => Json(serde_json::json!({
+            }),
+            None => serde_json::json!({
                 "answer": serde_json::Value::Null,
                 "provenance": "NONE",
                 "transforms": idx.len(),
                 "meta_transforms": meta_transforms,
-            })),
-        };
-    }
-    let source = req.source.unwrap_or_default();
-    match idx.predict(&engine.graph, &source) {
-        Some(p) => Json(serde_json::json!({
-            "answer": p.answer,
-            "distance": p.distance,
-            "confidence_permille": p.confidence_permille,
-            "provenance": "INFERRED_ANALOGY",
-            "basis": { "a": p.basis.0, "b": p.basis.1 },
-            "transforms": idx.len(),
-            "meta_transforms": meta_transforms,
-        })),
-        None => Json(serde_json::json!({
-            "answer": serde_json::Value::Null,
-            "provenance": "NONE",
-            "transforms": idx.len(),
-            "meta_transforms": meta_transforms,
-        })),
-    }
+            }),
+        }
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("analogy/index join error: {e}")))?;
+    Ok(Json(body))
 }
 
 async fn generate<const WORDS: usize>(
     State(state): State<Arc<AppState<WORDS>>>,
     Json(req): Json<GenerateRequest>,
-) -> Json<serde_json::Value> {
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     bump(&state);
     let engine = state.engine();
-    let model = extract_discourse(&engine.graph, req.max_triples.unwrap_or(64));
     let seed = req.seed.unwrap_or(0);
-    let sentence = generate_discourse(&model, seed);
-    Json(serde_json::json!({
-        "sentence": sentence,
-        "frames": model.frames.len(),
-        "triples": model.triples.len(),
-        "seed": seed,
-    }))
+    let max_triples = req.max_triples.unwrap_or(64);
+    // Discourse extraction is a full-graph scan; keep it off the async workers.
+    let body = tokio::task::spawn_blocking(move || {
+        let model = extract_discourse(&engine.graph, max_triples);
+        let sentence = generate_discourse(&model, seed);
+        serde_json::json!({
+            "sentence": sentence,
+            "frames": model.frames.len(),
+            "triples": model.triples.len(),
+            "seed": seed,
+        })
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("generate join error: {e}")))?;
+    Ok(Json(body))
 }
 
 async fn abduct<const WORDS: usize>(
     State(state): State<Arc<AppState<WORDS>>>,
     Json(req): Json<AbductRequest>,
-) -> Json<serde_json::Value> {
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     bump(&state);
     let engine = state.engine();
-    let report = engine.graph.abduct_gaps(req.max_proposals.unwrap_or(64));
-    Json(serde_json::json!({
-        "proposed": report.proposed,
-        "gaps_found": report.gaps_found,
-        "hypothesis_edges": engine.graph.hypothesis_edge_count(),
-    }))
+    let max_proposals = req.max_proposals.unwrap_or(64);
+    let body = tokio::task::spawn_blocking(move || {
+        let report = engine.graph.abduct_gaps(max_proposals);
+        serde_json::json!({
+            "proposed": report.proposed,
+            "gaps_found": report.gaps_found,
+            "hypothesis_edges": engine.graph.hypothesis_edge_count(),
+        })
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("abduct join error: {e}")))?;
+    Ok(Json(body))
 }
 
 async fn consolidate<const WORDS: usize>(
     State(state): State<Arc<AppState<WORDS>>>,
-) -> Json<serde_json::Value> {
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     bump(&state);
-    let report = state.engine().graph.consolidate_concepts(4);
-    Json(serde_json::json!({
-        "created": report.total_created,
-        "levels": state.engine().graph.supernode_levels(),
-    }))
+    let engine = state.engine();
+    let body = tokio::task::spawn_blocking(move || {
+        let report = engine.graph.consolidate_concepts(4);
+        serde_json::json!({
+            "created": report.total_created,
+            "levels": engine.graph.supernode_levels(),
+        })
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("consolidate join error: {e}")))?;
+    Ok(Json(body))
 }
 
 async fn dream<const WORDS: usize>(
     State(state): State<Arc<AppState<WORDS>>>,
     Json(req): Json<DreamRequest>,
-) -> Json<serde_json::Value> {
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     bump(&state);
+    let engine = state.engine();
     let mut cfg = DreamConfig {
         max_bridges: req.max_bridges,
         ..Default::default()
@@ -773,32 +892,43 @@ async fn dream<const WORDS: usize>(
     if let Some(o) = req.twin_overlap_permille {
         cfg.twin_overlap_permille = o;
     }
-    let report = state.engine().dream(&cfg);
-    Json(serde_json::json!({
-        "bridges_created": report.bridges_created,
-        "twin_pairs": report.twin_pairs,
-        "synthetic_edges_total": state.engine().graph.synthetic_edge_count(),
-    }))
+    let body = tokio::task::spawn_blocking(move || {
+        let report = engine.dream(&cfg);
+        serde_json::json!({
+            "bridges_created": report.bridges_created,
+            "twin_pairs": report.twin_pairs,
+            "synthetic_edges_total": engine.graph.synthetic_edge_count(),
+        })
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("dream join error: {e}")))?;
+    Ok(Json(body))
 }
 
 async fn prune<const WORDS: usize>(
     State(state): State<Arc<AppState<WORDS>>>,
     Json(req): Json<PruneRequest>,
-) -> Json<serde_json::Value> {
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     bump(&state);
     let target = req.target_bytes.unwrap_or_else(|| {
         let pct = req.percent_of_ceiling.unwrap_or(50).min(100);
         state.monitor.ceiling() * pct / 100
     });
-    let before = state.engine().graph.estimated_bytes();
-    let (edges, nodes) = state.engine().graph.prune(target);
-    Json(serde_json::json!({
-        "target_bytes": target,
-        "bytes_before": before,
-        "bytes_after": state.engine().graph.estimated_bytes(),
-        "edges_removed": edges,
-        "nodes_removed": nodes,
-    }))
+    let engine = state.engine();
+    let body = tokio::task::spawn_blocking(move || {
+        let before = engine.graph.estimated_bytes();
+        let (edges, nodes) = engine.graph.prune(target);
+        serde_json::json!({
+            "target_bytes": target,
+            "bytes_before": before,
+            "bytes_after": engine.graph.estimated_bytes(),
+            "edges_removed": edges,
+            "nodes_removed": nodes,
+        })
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("prune join error: {e}")))?;
+    Ok(Json(body))
 }
 
 async fn save<const WORDS: usize>(
@@ -1224,6 +1354,9 @@ async fn train_start<const WORDS: usize>(
             "elapsed_ms": report.elapsed_ms,
         }));
         st.autosave_current();
+        // Graph changed a lot: refresh telemetry on the next poll (single-flight,
+        // off the async runtime) instead of computing it inline.
+        st.invalidate_cognitive_cache();
         *job2.phase.lock() = "done".into();
     });
     Ok(Json(job.snapshot()))
@@ -1266,6 +1399,7 @@ async fn crawl_start<const WORDS: usize>(
             "edges": engine.graph.edge_count(),
         }));
         st.autosave_current();
+        st.invalidate_cognitive_cache();
         *job2.phase.lock() = "done".into();
     });
     Ok(Json(job.snapshot()))
@@ -1274,62 +1408,67 @@ async fn crawl_start<const WORDS: usize>(
 async fn graph<const WORDS: usize>(
     State(state): State<Arc<AppState<WORDS>>>,
     Query(q): Query<GraphQuery>,
-) -> Json<serde_json::Value> {
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     bump(&state);
     let engine = state.engine();
-    let g = &engine.graph;
     let limit = q.limit.unwrap_or(200).min(2000);
     let depth_filter = q.depth;
     let token_filter = q.token.clone();
     let allow_synthetic = q.allow_synthetic.unwrap_or(true);
-
-    let mut nodes: Vec<serde_json::Value> = Vec::new();
-    for n in g.nodes.iter() {
-        if let Some(d) = depth_filter {
-            if n.depth != d {
-                continue;
+    // Visualisation only needs labels + edges; walk the maps directly (no
+    // full-vector `to_snapshot` clone) and keep the scan off the async workers.
+    let body = tokio::task::spawn_blocking(move || {
+        let g = &engine.graph;
+        let mut nodes: Vec<serde_json::Value> = Vec::new();
+        for n in g.nodes.iter() {
+            if let Some(d) = depth_filter {
+                if n.depth != d {
+                    continue;
+                }
+            }
+            if let Some(t) = &token_filter {
+                if n.token.as_deref() != Some(t.as_str()) && n.label.as_deref() != Some(t.as_str()) {
+                    continue;
+                }
+            }
+            nodes.push(serde_json::json!({
+                "id": n.id,
+                "token": n.token,
+                "label": n.label,
+                "depth": n.depth,
+                "activation": n.activation.load(Ordering::Relaxed),
+            }));
+            if nodes.len() >= limit {
+                break;
             }
         }
-        if let Some(t) = &token_filter {
-            if n.token.as_deref() != Some(t.as_str()) && n.label.as_deref() != Some(t.as_str()) {
-                continue;
-            }
-        }
-        nodes.push(serde_json::json!({
-            "id": n.id,
-            "token": n.token,
-            "label": n.label,
-            "depth": n.depth,
-            "activation": n.activation.load(Ordering::Relaxed),
-        }));
-        if nodes.len() >= limit {
-            break;
-        }
-    }
-    nodes.sort_by_key(|v| v["id"].as_u64().unwrap_or(0));
+        nodes.sort_by_key(|v| v["id"].as_u64().unwrap_or(0));
 
-    let mut edges: Vec<serde_json::Value> = Vec::new();
-    for e in g.to_snapshot().edges.into_iter() {
-        if e.edge_type == EdgeType::Synthetic && !allow_synthetic {
-            continue;
-        }
-        edges.push(serde_json::json!({
-            "from": e.from,
-            "to": e.to,
-            "type": format!("{:?}", e.edge_type),
-            "horizon": format!("{:?}", e.horizon),
-            "weight": e.weight,
-        }));
-        if edges.len() >= limit * 4 {
-            break;
-        }
-    }
-    Json(serde_json::json!({
-        "nodes": nodes,
-        "edges": edges,
-        "node_count": g.node_count(),
-        "edge_count": g.edge_count(),
-    }))
+        let mut edges: Vec<serde_json::Value> = Vec::new();
+        let edge_cap = limit * 4;
+        g.for_each_edge(|from, to, edge_type, horizon, weight| {
+            if edge_type == EdgeType::Synthetic && !allow_synthetic {
+                return true;
+            }
+            edges.push(serde_json::json!({
+                "from": from,
+                "to": to,
+                "type": format!("{:?}", edge_type),
+                "horizon": format!("{:?}", horizon),
+                "weight": weight,
+            }));
+            edges.len() < edge_cap
+        });
+        serde_json::json!({
+            "nodes": nodes,
+            "edges": edges,
+            "node_count": g.node_count(),
+            "edge_count": g.edge_count(),
+        })
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("graph join error: {e}")))?;
+    Ok(Json(body))
 }
 
 async fn node<const WORDS: usize>(

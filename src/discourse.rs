@@ -27,9 +27,10 @@ use crate::analogy::{
 };
 use crate::graph::SparseGraph;
 use crate::tokenizer::Tokenizer;
+use std::collections::{HashMap, HashSet};
 
 /// Syntactic role of one token position in a sentence skeleton.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SlotRole {
     Subject,
     Relation,
@@ -299,6 +300,15 @@ pub struct DiscourseModel {
     pub triples: Vec<Triple>,
     /// Sentences that realise a verified triple, slot-aligned.
     pub templates: Vec<TripleTemplate>,
+    /// `frame.key() -> index in frames`, so accumulation is O(1) instead of a
+    /// per-comparison `key()` allocation scan.
+    frame_index: HashMap<String, usize>,
+    /// `template.key() -> index in templates`, for O(1) template accumulation.
+    template_index: HashMap<String, usize>,
+    /// `role -> index in role_tokens`, so role lookup is O(1).
+    role_index: HashMap<SlotRole, usize>,
+    /// `(role, token)` already recorded, replacing the linear dedupe scan.
+    role_seen: HashSet<(SlotRole, String)>,
 }
 
 impl DiscourseModel {
@@ -307,15 +317,44 @@ impl DiscourseModel {
     }
 
     fn remember_role_token(&mut self, role: SlotRole, tok: &str) {
-        let entry = match self.role_tokens.iter_mut().find(|(r, _)| *r == role) {
-            Some((_, list)) => list,
+        if !self.role_seen.insert((role, tok.to_string())) {
+            return;
+        }
+        let idx = match self.role_index.get(&role).copied() {
+            Some(i) => i,
             None => {
                 self.role_tokens.push((role, Vec::new()));
-                &mut self.role_tokens.last_mut().unwrap().1
+                let i = self.role_tokens.len() - 1;
+                self.role_index.insert(role, i);
+                i
             }
         };
-        if !entry.iter().any(|t| t == tok) {
-            entry.push(tok.to_string());
+        self.role_tokens[idx].1.push(tok.to_string());
+    }
+
+    /// Record a frame observation, reusing the `frame.key()` computed by the
+    /// caller so no string is rebuilt during accumulation.
+    fn observe_frame(&mut self, frame: &SyntaxFrame, key: String) {
+        match self.frame_index.get(&key).copied() {
+            Some(i) => self.frames[i].count += 1,
+            None => {
+                let i = self.frames.len();
+                self.frames.push(frame.clone());
+                self.frame_index.insert(key, i);
+            }
+        }
+    }
+
+    /// Record a template observation, reusing the `template.key()` computed by
+    /// the caller so no string is rebuilt during accumulation.
+    fn observe_template(&mut self, template: TripleTemplate, key: String) {
+        match self.template_index.get(&key).copied() {
+            Some(i) => self.templates[i].count += 1,
+            None => {
+                let i = self.templates.len();
+                self.templates.push(template);
+                self.template_index.insert(key, i);
+            }
         }
     }
 
@@ -402,15 +441,46 @@ pub fn extract_discourse_with_bridges<const WORDS: usize>(
     for s in sentences {
         all_sentences.extend(split_sentences(&s));
     }
+    // Index verified triples by their ASCII-lowercased subject (matching the
+    // case-folding used by `sentence_realises`), so a sentence only inspects
+    // the triples whose subject it actually contains instead of scanning the
+    // whole triple list on every sentence.
+    let mut by_subject: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, t) in triples.iter().enumerate() {
+        by_subject
+            .entry(t.subject.to_ascii_lowercase())
+            .or_default()
+            .push(i);
+    }
     for sentence in all_sentences {
         // Only sentences that realise a verified triple are kept: this is what
         // prevents fragments, prefixes and cross-sentence windows from
         // polluting the frame/role model.
-        let Some(triple) = triples
-            .iter()
-            .find(|t| sentence_realises(&sentence, t))
-            .cloned()
-        else {
+        let sent_set: HashSet<String> =
+            sentence.iter().map(|t| t.to_ascii_lowercase()).collect();
+        let mut cand: Vec<usize> = Vec::new();
+        for tok in &sent_set {
+            if let Some(list) = by_subject.get(tok.as_str()) {
+                cand.extend(list.iter().copied());
+            }
+        }
+        cand.sort_unstable();
+        cand.dedup();
+        let mut chosen: Option<usize> = None;
+        for &i in &cand {
+            let t = &triples[i];
+            // Necessary condition first (cheap set lookups), then the ordered
+            // `s < r < o` check. Ascending index order preserves the original
+            // first-match semantics.
+            if sent_set.contains(&t.relation.to_ascii_lowercase())
+                && sent_set.contains(&t.object.to_ascii_lowercase())
+                && sentence_realises(&sentence, t)
+            {
+                chosen = Some(i);
+                break;
+            }
+        }
+        let Some(triple) = chosen.map(|i| triples[i].clone()) else {
             continue;
         };
         let frame =
@@ -421,26 +491,18 @@ pub fn extract_discourse_with_bridges<const WORDS: usize>(
         for (tok, role) in sentence.iter().zip(frame.roles.iter()) {
             model.remember_role_token(*role, tok);
         }
-        if let Some(existing) = model.frames.iter_mut().find(|f| f.key() == frame.key()) {
-            existing.count += 1;
-        } else {
-            model.frames.push(frame.clone());
-        }
+        // Compute each key once and reuse it for O(1) accumulation instead of
+        // rebuilding the key string on every comparison in a linear scan.
+        let frame_key = frame.key();
+        model.observe_frame(&frame, frame_key);
         let template = TripleTemplate {
             triple,
             frame,
             slots: sentence,
             count: 1,
         };
-        if let Some(existing) = model
-            .templates
-            .iter_mut()
-            .find(|t| t.key() == template.key())
-        {
-            existing.count += 1;
-        } else {
-            model.templates.push(template);
-        }
+        let template_key = template.key();
+        model.observe_template(template, template_key);
     }
     model.triples = triples.to_vec();
     model

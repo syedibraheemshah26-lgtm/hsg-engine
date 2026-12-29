@@ -22,6 +22,15 @@ pub type NodeId = u32;
 
 /// Number of preceding tokens folded into a rolling context vector.
 pub const CONTEXT_WINDOW: usize = 8;
+
+/// Graph size above which the emergent-role cache is only refreshed once the
+/// graph has moved by [`ROLE_CACHE_DELTA_NODES`]. Below this, roles rebuild on
+/// any change so short sessions and tests always see exact role assignments.
+pub const ROLE_CACHE_SMALL_GRAPH_NODES: usize = 2_000;
+/// Minimum node-count delta (and 4x edge delta) required to rebuild the
+/// emergent-role cache on a large graph. Prevents a crawling ingest pass from
+/// re-running the full-graph entropy scan on every single page.
+pub const ROLE_CACHE_DELTA_NODES: usize = 2_000;
 /// Forward token co-occurrence span (in tokens) for short-range Hebbian edges.
 pub const COOCCURRENCE_WINDOW: usize = 8;
 /// A context query must land within this Hamming radius to count as a match.
@@ -607,15 +616,40 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
         edges
     }
 
+    /// Visit every edge without cloning node vectors. `f(from, to, edge_type,
+    /// horizon, weight)` is called once per edge; if it returns `false`,
+    /// iteration stops early. Used by `/api/graph` for lightweight visualisation
+    /// without building a full `GraphSnapshot`.
+    pub fn for_each_edge(&self, mut f: impl FnMut(NodeId, NodeId, EdgeType, Horizon, u32) -> bool) {
+        for e in self.edges.iter() {
+            let (from, to, edge_type) = *e.key();
+            if !f(
+                from,
+                to,
+                edge_type,
+                e.horizon,
+                e.weight.load(Ordering::Relaxed),
+            ) {
+                break;
+            }
+        }
+    }
+
     /// Observed context -> token edge weight learned so far (the engine's
     /// associative memory size, in units of single-token predictions).
     pub fn learned_transitions(&self) -> u64 {
+        // Snapshot ids before calling back into `nodes`/`outgoing`: holding a
+        // DashMap iterator guard while a writer parks on the same shard would
+        // deadlock.
+        let ctx_ids: Vec<NodeId> = self
+            .nodes
+            .iter()
+            .filter(|n| n.depth == 1)
+            .map(|n| n.id)
+            .collect();
         let mut total = 0u64;
-        for node in self.nodes.iter() {
-            if node.depth != 1 {
-                continue;
-            }
-            for nb in self.outgoing(node.id, false) {
+        for id in ctx_ids {
+            for nb in self.outgoing(id, false) {
                 if nb.edge_type == EdgeType::Observed && nb.horizon == Horizon::Immediate {
                     if self
                         .nodes
@@ -1165,16 +1199,41 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
     }
 
     /// Emergent structural role table (Glue / Operator vs Content Anchor),
-    /// computed from the graph's own topology and cached until the graph's
-    /// size changes. This is the zero-lexicon replacement for hardcoded
-    /// function-word / stop-word lists.
+    /// computed from the graph's own topology and cached. This is the
+    /// zero-lexicon replacement for hardcoded function-word / stop-word lists.
+    ///
+    /// A small graph rebuilds on any size change so short sessions and tests
+    /// always see exact roles. Once the graph is large (at or above
+    /// `ROLE_CACHE_SMALL_GRAPH_NODES`), the cache is only rebuilt when the
+    /// graph has grown or shrunk by at least `ROLE_CACHE_DELTA_NODES`, so a
+    /// crawling ingest pass does not re-run the full-graph entropy scan on
+    /// every page. Callers that need exact roles immediately (consolidation,
+    /// explicit queries) use [`Self::refresh_structural_roles`].
     pub fn structural_roles(&self) -> Arc<crate::roles::TokenRoles> {
         let sig = (self.nodes.len(), self.edges.len());
         if let Some((nc, ec, roles)) = self.roles_cache.read().as_ref() {
             if (*nc, *ec) == sig {
                 return Arc::clone(roles);
             }
+            let large = sig.0 >= ROLE_CACHE_SMALL_GRAPH_NODES;
+            let moved = sig.0.abs_diff(*nc) >= ROLE_CACHE_DELTA_NODES
+                || sig.1.abs_diff(*ec) >= ROLE_CACHE_DELTA_NODES * 4;
+            if large && !moved {
+                return Arc::clone(roles);
+            }
         }
+        self.rebuild_structural_roles()
+    }
+
+    /// Rebuild the emergent role table unconditionally and cache it. Used on
+    /// explicit consolidation/query so the role table reflects a graph change
+    /// regardless of the delta threshold.
+    pub fn refresh_structural_roles(&self) -> Arc<crate::roles::TokenRoles> {
+        self.rebuild_structural_roles()
+    }
+
+    fn rebuild_structural_roles(&self) -> Arc<crate::roles::TokenRoles> {
+        let sig = (self.nodes.len(), self.edges.len());
         let roles = Arc::new(crate::roles::TokenRoles::build(self));
         *self.roles_cache.write() = Some((sig.0, sig.1, Arc::clone(&roles)));
         roles

@@ -155,64 +155,62 @@ fn log2_scaled16(x: u64) -> u64 {
 /// language-agnostic: punctuation, keywords and function words are classified
 /// by the same topology.
 pub fn token_stats<const WORDS: usize>(graph: &SparseGraph<WORDS>) -> HashMap<NodeId, TokenStats> {
+    // Snapshot node ids/labels first: a DashMap iterator holds a shard read
+    // guard, and re-entering the same map (or token_map, which ingest locks
+    // before inserting into `nodes`) while a writer is parked deadlocks.
+    let mut token_ids: Vec<NodeId> = Vec::new();
+    let mut token_set: HashSet<NodeId> = HashSet::new();
+    let mut ctx_nodes: Vec<(NodeId, String)> = Vec::new();
+    for entry in graph.nodes.iter() {
+        let n = entry.value();
+        match n.depth {
+            0 => {
+                token_ids.push(n.id);
+                token_set.insert(n.id);
+            }
+            1 => {
+                if let Some(l) = n.label.as_deref() {
+                    ctx_nodes.push((n.id, l.to_string()));
+                }
+            }
+            _ => {}
+        }
+    }
     // next_counts[token_id][successor_id] = accumulated weight
     let mut next_counts: HashMap<NodeId, HashMap<NodeId, u64>> = HashMap::new();
     let mut pred_sets: HashMap<NodeId, HashSet<NodeId>> = HashMap::new();
-
-    for entry in graph.nodes.iter() {
-        let n = entry.value();
-        if n.depth != 0 {
-            continue;
-        }
+    for &id in &token_ids {
         // Predecessors from observed token→token incoming edges.
         // Only depth-0 tokens count as genuine predecessors: a super-node
         // membership edge (parent -> member) is not a next-token transition and
         // must not perturb the token's emergent role.
         let mut preds: HashSet<NodeId> = HashSet::new();
-        for nb in graph.incoming(n.id, false) {
+        for nb in graph.incoming(id, false) {
             if nb.edge_type != EdgeType::Observed {
                 continue;
             }
-            let is_token = graph
-                .nodes
-                .get(&nb.node)
-                .map(|p| p.depth == 0)
-                .unwrap_or(false);
-            if is_token {
+            if token_set.contains(&nb.node) {
                 preds.insert(nb.node);
             }
         }
-        pred_sets.insert(n.id, preds);
+        pred_sets.insert(id, preds);
         // Ensure a row exists even for tokens with no context observations.
-        next_counts.entry(n.id).or_default();
+        next_counts.entry(id).or_default();
     }
-
     // Next-token distribution from context nodes: label's last token -> next.
-    for entry in graph.nodes.iter() {
-        let n = entry.value();
-        if n.depth != 1 {
-            continue;
-        }
-        let Some(label) = n.label.as_deref() else {
-            continue;
-        };
+    for (id, label) in &ctx_nodes {
         let Some(last_tok) = last_label_token(label) else {
             continue;
         };
         let Some(last_id) = graph.token_map.get(last_tok.as_str()).map(|v| *v.value()) else {
             continue;
         };
-        for nb in graph.outgoing(n.id, false) {
+        for nb in graph.outgoing(*id, false) {
             if nb.edge_type != EdgeType::Observed {
                 continue;
             }
             // Only depth-0 tokens are next-token successors.
-            let is_token = graph
-                .nodes
-                .get(&nb.node)
-                .map(|t| t.depth == 0)
-                .unwrap_or(false);
-            if !is_token {
+            if !token_set.contains(&nb.node) {
                 continue;
             }
             *next_counts
@@ -222,7 +220,6 @@ pub fn token_stats<const WORDS: usize>(graph: &SparseGraph<WORDS>) -> HashMap<No
                 .or_insert(0) += nb.weight as u64;
         }
     }
-
     let mut stats: HashMap<NodeId, TokenStats> = HashMap::with_capacity(next_counts.len());
     for (id, succ) in next_counts {
         let weights: Vec<u64> = succ.values().copied().collect();

@@ -17,7 +17,12 @@ pub const DEFAULT_BUCKETS: usize = 1 << DEFAULT_SAMPLES;
 /// probe depth keeps candidate collection and lookup latency flat at 300k-1M+
 /// nodes instead of degrading linearly with the corpus. The most recently
 /// inserted IDs are probed first because hot context nodes are allocated late.
-pub const MAX_BUCKET_PROBE: usize = 256;
+///
+/// With `DEFAULT_TABLES` = 16 this bounds a query to at most 512 candidates
+/// (`16 * 32`), an 8x reduction from the former 256-per-bucket probe with a
+/// negligible recall difference (each candidate is still re-ranked by exact
+/// POPCNT Hamming distance).
+pub const MAX_BUCKET_PROBE: usize = 32;
 
 /// Identity hasher for integer bucket keys (fast, deterministic).
 #[derive(Default)]
