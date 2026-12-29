@@ -1719,6 +1719,80 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
         }
     }
 
+    /// Drop **redundant cross-sentence context nodes**.
+    ///
+    /// Training indexes two depth-1 context keys per token: the sentence-local
+    /// key (the tokens since the last sentence break) and a full-window key
+    /// that may span a sentence break. The full-window key is only needed when
+    /// it *disambiguates* a prompt that spans sentences (e.g. "Alice owns a red
+    /// car. The door is" vs "Bob owns a blue bike. The door is"). When the
+    /// full-window node's outgoing Observed token set is identical to the
+    /// sentence-local node for its suffix (after the last sentence break), and
+    /// that local node has a single successor, the full-window node adds no
+    /// information: it is a duplicate that costs a node, its vector and its
+    /// edges. Dropping it trims context-node bloat without changing any recall
+    /// path (the sentence-local node answers the same prompt).
+    ///
+    /// Returns `(nodes_removed, edges_removed)`. Deterministic: nodes are
+    /// visited in ascending id order and the decision is a pure set comparison.
+    pub fn compact_context_nodes(&self) -> (usize, usize) {
+        use std::collections::{BTreeSet, HashMap};
+        let edges_before = self.edge_count();
+        // Snapshot depth-1 nodes first: never hold a DashMap iterator while
+        // re-entering the same maps (writer-preferring shard locks).
+        let mut ctx: Vec<(NodeId, String, BTreeSet<String>)> = Vec::new();
+        for entry in self.nodes.iter() {
+            let n = entry.value();
+            if n.depth != 1 {
+                continue;
+            }
+            let Some(lbl) = n.label.clone() else { continue };
+            let succ: BTreeSet<String> = self
+                .outgoing(n.id, false)
+                .into_iter()
+                .filter(|nb| nb.edge_type == EdgeType::Observed)
+                .filter_map(|nb| self.nodes.get(&nb.node).and_then(|x| x.token.clone()))
+                .collect();
+            ctx.push((n.id, lbl, succ));
+        }
+        // Index sentence-local nodes by label text (nodes whose window has no
+        // sentence terminator). Map value: (node id, successors).
+        let mut local: HashMap<String, (NodeId, BTreeSet<String>)> = HashMap::new();
+        for (id, lbl, succ) in &ctx {
+            if !label_has_sentence_break(lbl) {
+                local.insert(lbl.clone(), (*id, succ.clone()));
+            }
+        }
+        let mut to_drop: Vec<NodeId> = Vec::new();
+        for (id, lbl, succ) in &ctx {
+            if !label_has_sentence_break(lbl) {
+                continue;
+            }
+            let Some(suffix_key) = sentence_local_suffix_label(lbl) else { continue };
+            let Some((_lid, lsucc)) = local.get(&suffix_key) else { continue };
+            // Redundant only when the local node alone already yields the same
+            // (single) successor. If the local node fans out, the full-window
+            // node may be the disambiguating key - keep it.
+            if lsucc.len() == 1 && lsucc == succ {
+                to_drop.push(*id);
+            }
+        }
+        to_drop.sort_unstable();
+        let mut removed = 0usize;
+        for id in to_drop {
+            if self.remove_node(id) {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            // Drop the removed ids from the LSH so it does not keep yielding
+            // dead candidates, mirroring `prune`.
+            let live: std::collections::HashSet<u32> = self.nodes.iter().map(|n| n.id).collect();
+            self.lsh.write().compact(&live);
+        }
+        let edges_removed = edges_before.saturating_sub(self.edge_count());
+        (removed, edges_removed)
+    }
     /// Walk neighbours of a set of nodes, returning a fresh activation frontier.
     /// Pure integer arithmetic: contribution = score * decay/1000 * min(w, 64).
     pub fn propagate(
@@ -1840,6 +1914,35 @@ impl<const WORDS: usize> SparseGraph<WORDS> {
         graph.epoch.store(snapshot.epoch.max(1), Ordering::Relaxed);
         graph
     }
+}
+
+/// True when a `ctx[...]` label's token window contains a sentence terminator
+/// anywhere (i.e. it is a cross-sentence / full-window context key).
+fn label_has_sentence_break(label: &str) -> bool {
+    let Some(inner) = label.strip_prefix("ctx[").and_then(|s| s.strip_suffix(']')) else {
+        return false;
+    };
+    crate::tokenizer::Tokenizer::tokenize(inner)
+        .into_iter()
+        .filter(|t| t.kind != crate::tokenizer::TokenKind::Whitespace)
+        .any(|t| ends_sentence(&t.text))
+}
+
+/// The sentence-local key for a cross-sentence `ctx[...]` label: the tokens
+/// after its last sentence terminator, rebuilt as a `ctx[...]` label.
+fn sentence_local_suffix_label(label: &str) -> Option<String> {
+    let inner = label.strip_prefix("ctx[")?.strip_suffix(']')?;
+    let toks: Vec<String> = crate::tokenizer::Tokenizer::tokenize(inner)
+        .into_iter()
+        .filter(|t| t.kind != crate::tokenizer::TokenKind::Whitespace)
+        .map(|t| t.text)
+        .collect();
+    let last_break = toks.iter().rposition(|t| ends_sentence(t))?;
+    let suffix = &toks[last_break + 1..];
+    if suffix.is_empty() {
+        return None;
+    }
+    SparseGraph::<1>::context_label(suffix)
 }
 
 /// Tokens that terminate a sentence (co-occurrence does not cross these).

@@ -331,3 +331,35 @@ fn m7_t11_punctuation_only_prompt_does_not_match_a_context_node() {
     let (_, trace) = engine.think(".", &think);
     assert!(trace.hops.is_empty(), "punctuation prompt should not hit a context node");
 }
+
+#[test]
+fn m7_t12_context_compaction_drops_only_redundant_duplicates() {
+    // Cross-sentence context keys that merely duplicate a sentence-local node
+    // (same single successor) are dropped; the disambiguating keys a
+    // cross-sentence prompt relies on are kept.
+    let engine = Engine::<32>::new(0x4853_472D_454E_4749);
+    let cfg = IngestConfig { threads: 0, chunk_tokens: 2048 };
+    ingest_text(
+        &engine.graph,
+        "Alice owns a red car. The door is locked.\nBob owns a blue bike. The door is open.\n",
+        &cfg,
+    );
+    let think = ThinkConfig {
+        thinking_steps: 0,
+        creativity_permille: 0,
+        max_tokens: 6,
+        ..Default::default()
+    };
+    let ctx_before = engine.graph.node_depth_counts()[1];
+    let (removed, _edges) = engine.graph.compact_context_nodes();
+    let ctx_after = engine.graph.node_depth_counts()[1];
+    assert!(removed > 0, "expected redundant context nodes to be dropped");
+    assert_eq!(ctx_after, ctx_before - removed);
+    // Recall is unchanged: short prompts hit the sentence node and
+    // cross-sentence prompts still use the preceding sentence.
+    assert_eq!(engine.think("The door is", &think).0, "locked.");
+    assert_eq!(engine.think("Alice owns a red car. The door is", &think).0, "locked.");
+    assert_eq!(engine.think("Bob owns a blue bike. The door is", &think).0, "open.");
+    assert!(engine.think("Alice owns a", &think).0.starts_with("red"));
+    assert!(engine.think("Bob owns a blue", &think).0.starts_with("bike"));
+}

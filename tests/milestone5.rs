@@ -145,3 +145,38 @@ fn m5_t6_frontier_resumes_and_grows_the_dataset() {
         .any(|v| v == "https://en.wikipedia.org/wiki/Photosynthesis"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn m5_t7_extraction_strips_navigation_boilerplate() {
+    // Article prose survives; navbox / sidebar / references / category chrome
+    // and the back-matter sections after "See also" do not leak into text.
+    let html = r#"<html><body>
+        <div class="sidebar nomobile" role="navigation"><p>NAV SIDEBAR JUNK</p></div>
+        <div id="mw-content-text"><div class="mw-parser-output">
+        <p>Photosynthesis is the process used by plants to convert light into energy.</p>
+        <div class="navbox"><table><tr><td>NAVBOX JUNK</td></tr></table></div>
+        <div class="mw-references-wrap"><ol><li>REFERENCE JUNK</li></ol></div>
+        <p>Chlorophyll absorbs light in the blue and red bands.</p>
+        </div></div>
+        <div id="catlinks"><p>Categories: Biology</p></div>
+        </body></html>"#;
+    let text = extract_text(html);
+    assert!(text.contains("Photosynthesis is the process used by plants"), "{text}");
+    assert!(text.contains("Chlorophyll absorbs light"), "{text}");
+    for leaked in ["NAV SIDEBAR JUNK", "NAVBOX JUNK", "REFERENCE JUNK", "Categories: Biology"] {
+        assert!(!text.contains(leaked), "boilerplate leaked: {leaked:?} in {text:?}");
+    }
+}
+#[test]
+fn m5_t8_extraction_truncates_at_back_matter_sections() {
+    let html = r#"<html><body><div id="mw-content-text">
+        <p>Science is a systematic discipline that builds knowledge.</p>
+        <h2>See also</h2><ul><li>List of sciences</li></ul>
+        <h2>References</h2><p>Citation one.</p>
+        </div></body></html>"#;
+    let text = extract_text(html);
+    assert!(text.contains("Science is a systematic discipline"), "{text}");
+    for leaked in ["List of sciences", "Citation one", "References"] {
+        assert!(!text.contains(leaked), "back matter leaked: {leaked:?} in {text:?}");
+    }
+}

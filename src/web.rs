@@ -344,6 +344,13 @@ pub fn extract_text(html: &str) -> String {
                 }
                 break;
             }
+            // Skip Wikipedia/MediaWiki boilerplate blocks (navigation boxes,
+            // sidebars, reference lists, category links) so they never leak
+            // into the ingested prose.
+            if let Some(end) = skip_boilerplate_block(body, i) {
+                i = end;
+                continue;
+            }
             // Skip script/style/noscript/svg/table blocks entirely.
             if let Some(tag) = skip_block_tag(body, i) {
                 if let Some(close) = find_ci(&body[i..], &format!("</{}", tag)) {
@@ -373,7 +380,144 @@ pub fn extract_text(html: &str) -> String {
         out.push_str(&decode_entities(&body[i..next]));
         i = next;
     }
-    collapse_whitespace(&out)
+    let collapsed = collapse_whitespace(&out);
+    truncate_trailing_sections(&collapsed)
+}
+
+/// Section headings that mark the end of an article's prose (back-matter:
+/// link lists, footnotes, citation lists). Once one of these appears as a
+/// standalone line, everything after it is navigation/reference chrome.
+const TRAILING_SECTION_HEADINGS: &[&str] = &[
+    "See also",
+    "Notes",
+    "References",
+    "External links",
+    "Further reading",
+    "Bibliography",
+    "Citations",
+    "Sources",
+];
+
+/// Cut the extracted text at the first standalone trailing-section heading.
+/// A heading is matched only when the whole trimmed line equals the heading
+/// (case-insensitive), so a prose sentence that merely starts with "Notes" is
+/// not mistaken for a section break.
+fn truncate_trailing_sections(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        let t = line.trim();
+        if TRAILING_SECTION_HEADINGS
+            .iter()
+            .any(|h| t.eq_ignore_ascii_case(h))
+        {
+            break;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Boilerplate element classes/ids that carry navigation chrome rather than
+/// article prose. Matched against the opening tag's `class="..."` or `id="..."`
+/// attribute text (lowercased).
+const BOILERPLATE_MARKERS: &[&str] = &[
+    "navbox",
+    "sidebar",
+    "mw-references",
+    "references",
+    "reflist",
+    "catlinks",
+    "printfooter",
+    "mw-editsection",
+    "mw-jump-link",
+    "mw-navigation",
+    "mw-panel",
+    "mw-head",
+    "toc",
+    "thumb",
+    "gallery",
+];
+
+/// If the `<div>` (or `<table>`/`<ol>`/`<ul>`) opening at `i` carries a
+/// boilerplate class/id, return the byte offset just past its matching close
+/// tag; otherwise `None`. Nesting is handled by counting same-name open/close
+/// tags so a navbox containing divs is skipped whole.
+fn skip_boilerplate_block(body: &str, i: usize) -> Option<usize> {
+    let rest = body.get(i..)?;
+    if !rest.starts_with('<') || rest.starts_with("</") || rest.starts_with("<!") {
+        return None;
+    }
+    let gt = find_tag_end(body, i)?;
+    let tag_slice = &body[i + 1..gt];
+    let name = tag_name(tag_slice).to_ascii_lowercase();
+    if !matches!(name.as_str(), "div" | "table" | "ol" | "ul" | "section" | "aside") {
+        return None;
+    }
+    // Match against the opening tag's class / id attribute values only.
+    let open_l = body[i..=gt].to_ascii_lowercase();
+    let marked = BOILERPLATE_MARKERS.iter().any(|m| {
+        let needle = *m;
+        for attr in ["class=\"", "id=\""] {
+            let mut from = 0usize;
+            while let Some(p) = open_l[from..].find(attr) {
+                let start = from + p + attr.len();
+                let end = open_l[start..].find('"').map(|e| start + e).unwrap_or(open_l.len());
+                // A class token matches when it equals the marker or (for
+                // longer markers) carries it as a prefix, so `mw-references-wrap`
+                // matches `mw-references` and `navbox-inner` matches `navbox`.
+                // Short markers (`toc`, `thumb`) match exactly to avoid
+                // over-matching unrelated class names.
+                if open_l[start..end].split_whitespace().any(|tok| {
+                    tok == needle || (needle.len() >= 6 && tok.starts_with(needle))
+                }) {
+                    return true;
+                }
+                from = end;
+            }
+        }
+        false
+    });
+    if !marked {
+        return None;
+    }
+    // Count nested same-name tags to find the matching close.
+    let open_needle = format!("<{}", name);
+    let close_needle = format!("</{}", name);
+    let mut depth = 1usize;
+    let mut pos = gt + 1;
+    while pos < body.len() {
+        let next_open = find_ci(&body[pos..], &open_needle).map(|p| pos + p);
+        let next_close = find_ci(&body[pos..], &close_needle).map(|p| pos + p);
+        let (which, at) = match (next_open, next_close) {
+            (Some(o), Some(c)) => {
+                if o < c { (true, o) } else { (false, c) }
+            }
+            (Some(o), None) => (true, o),
+            (None, Some(c)) => (false, c),
+            (None, None) => break,
+        };
+        if which {
+            // Ignore self-closing or attribute-embedded matches by requiring the
+            // next char to be '>' or whitespace.
+            let after = body.as_bytes().get(at + open_needle.len()).copied();
+            if matches!(after, Some(b'>') | Some(b' ') | Some(b'\n') | Some(b'\t') | Some(b'/')) {
+                depth += 1;
+            }
+            pos = at + open_needle.len();
+        } else {
+            depth -= 1;
+            if let Some(cgt) = find_tag_end(body, at) {
+                pos = cgt + 1;
+            } else {
+                return Some(body.len());
+            }
+            if depth == 0 {
+                return Some(pos);
+            }
+        }
+    }
+    Some(body.len())
 }
 fn skip_block_tag(body: &str, i: usize) -> Option<&'static str> {
     for tag in ["script", "style", "noscript", "svg", "table", "nav", "footer", "header"] {
@@ -650,6 +794,20 @@ pub fn crawl_controlled<const WORDS: usize>(
 /// `cfg.memory_ceiling_bytes`, prune the graph down to
 /// `cfg.prune_target_permille` of the ceiling. Returns `Some((edges, nodes))`
 /// when a prune ran, `None` otherwise.
+/// True when the process footprint has reached the configured prune
+/// high-water mark. Shared by the compaction step and pruning so both trigger
+/// on the same signal.
+fn over_high_water<const WORDS: usize>(graph: &SparseGraph<WORDS>, cfg: &CrawlConfig) -> bool {
+    if cfg.memory_ceiling_bytes == 0 {
+        return false;
+    }
+    let used = graph.estimated_bytes() + crate::subword::cache_bytes();
+    crate::memory::over_high_water(
+        used,
+        cfg.memory_ceiling_bytes,
+        crate::memory::PRUNE_HIGH_WATER_PERMILLE,
+    )
+}
 pub fn prune_if_over_high_water<const WORDS: usize>(
     graph: &SparseGraph<WORDS>,
     cfg: &CrawlConfig,
@@ -816,10 +974,17 @@ pub fn crawl_with<const WORDS: usize>(
                         report.links_queued += 1;
                     }
                 }
-                // Autonomous memory guard: prune low-weight edges / cold nodes
-                // once the process footprint reaches 90% of the configured
-                // ceiling, so a long crawl stays bounded without an external
-                // trigger.
+                // Autonomous memory guard: once the footprint reaches the
+                // high-water mark, first drop redundant cross-sentence context
+                // nodes (duplicates of a sentence-local node that already
+                // yields the same successor), then fall back to pruning
+                // low-weight edges / cold nodes.
+                if over_high_water(graph, cfg) {
+                    let (_, ctx_nodes) = graph.compact_context_nodes();
+                    if ctx_nodes > 0 {
+                        report.auto_pruned_nodes += ctx_nodes;
+                    }
+                }
                 if let Some((e, n)) = prune_if_over_high_water(graph, cfg) {
                     report.auto_prunes += 1;
                     report.auto_pruned_edges += e;
@@ -853,6 +1018,10 @@ pub fn crawl_with<const WORDS: usize>(
     if report.stopped_reason.is_empty() {
         report.stopped_reason = "done".into();
     }
+    // Final context-node compaction: the graph is quiescent here, so a single
+    // pass reclaims every redundant cross-sentence context duplicate.
+    let (_, ctx_nodes) = graph.compact_context_nodes();
+    report.auto_pruned_nodes += ctx_nodes;
     report.visited_total = visited.len();
     report.frontier_remaining = queue.len();
     report.elapsed_ms = started.elapsed().as_millis();

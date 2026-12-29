@@ -917,13 +917,17 @@ async fn prune<const WORDS: usize>(
     let engine = state.engine();
     let body = tokio::task::spawn_blocking(move || {
         let before = engine.graph.estimated_bytes();
+        // Reclaim redundant cross-sentence context duplicates first: they cost
+        // no recall, so pruning has less to do.
+        let (ctx_nodes, ctx_edges) = engine.graph.compact_context_nodes();
         let (edges, nodes) = engine.graph.prune(target);
         serde_json::json!({
             "target_bytes": target,
             "bytes_before": before,
             "bytes_after": engine.graph.estimated_bytes(),
-            "edges_removed": edges,
-            "nodes_removed": nodes,
+            "edges_removed": edges + ctx_edges,
+            "nodes_removed": nodes + ctx_nodes,
+            "context_nodes_compacted": ctx_nodes,
         })
     })
     .await
