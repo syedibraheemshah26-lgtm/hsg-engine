@@ -112,6 +112,31 @@ pub fn char_ngrams(token: &str) -> Vec<String> {
     out
 }
 
+/// Case-variant lookup candidates for a token, most specific first: as written,
+/// ASCII-lowercased, Capitalised, ASCII-uppercased. Used by the OOV resolver to
+/// find an existing vocabulary node of a different capitalisation.
+pub fn case_variants(token: &str) -> Vec<String> {
+    let mut out = vec![token.to_string()];
+    if !token.chars().any(|c| c.is_alphabetic()) {
+        return out;
+    }
+    let lower = token.to_ascii_lowercase();
+    let cap = {
+        let mut chars = lower.chars();
+        match chars.next() {
+            Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+            None => lower.clone(),
+        }
+    };
+    let upper = token.to_ascii_uppercase();
+    for v in [lower, cap, upper] {
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    out
+}
+
 /// Subword-blended token vector: the weighted bundle of the full-token hash
 /// (weight `FULL_TOKEN_WEIGHT`) and each character n-gram hash (weight 1).
 ///

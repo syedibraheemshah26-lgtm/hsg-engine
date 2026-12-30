@@ -66,6 +66,10 @@ pub struct ThoughtTrace {
     pub thinking_steps: u32,
     /// The prompt already ended a sentence, so there was nothing to continue.
     pub complete_sentence: bool,
+    /// The prompt had no grounded continuation at all (no exact context, no
+    /// verified triple/analogy, no discourse template, no grounded successor),
+    /// so the answer is the empty refusal rather than a leaked fallback token.
+    pub no_grounded_match: bool,
     /// Total clean-up snaps performed across all hops of this reasoning run.
     pub cleanups: u32,
 }
@@ -258,6 +262,100 @@ impl<const WORDS: usize> Engine<WORDS> {
             .collect()
     }
 
+    /// Glue -> Glue penalty: when the current focus (the last token of the
+    /// working context) is itself a Glue node, block Glue candidates. A Glue
+    /// token followed by another Glue token is an operator chain with no
+    /// content anchor - the signature of word salad ("what ... are", "of the
+    /// and"). When the focus is content, Glue candidates are allowed to survive
+    /// (grammar needs them, e.g. "car" -> "." or "in"). Applied uniformly to
+    /// every candidate route so System-1 and System-2 share one rule.
+    fn without_glue_chain(
+        &self,
+        ranked: Vec<(NodeId, u64)>,
+        working_tokens: &[String],
+        roles: &crate::roles::TokenRoles,
+    ) -> Vec<(NodeId, u64)> {
+        let focus_is_glue = working_tokens
+            .last()
+            .map(|t| roles.is_glue(t))
+            .unwrap_or(false);
+        if !focus_is_glue {
+            return ranked;
+        }
+        self.without_glue_candidates(ranked, roles)
+    }
+
+    /// Content (non-Glue, alphanumeric, non-terminator) tokens of a prompt
+    /// that are actually in the graph vocabulary, after case-variant
+    /// canonicalisation only. Deliberately does NOT apply subword resolution:
+    /// a typo or unrelated OOV word (`eat` -> `boils`) must not be allowed to
+    /// invent a grounded token and pass the grounding predicate. Empty means
+    /// the prompt is Glue/punctuation or entirely unknown.
+    fn prompt_content_tokens(&self, tokens: &[String]) -> Vec<String> {
+        let roles = self.graph.structural_roles();
+        tokens
+            .iter()
+            .filter_map(|t| {
+                if !t.chars().any(|c| c.is_alphanumeric())
+                    || crate::graph::ends_sentence(t)
+                    || roles.is_glue(t)
+                {
+                    return None;
+                }
+                if self.graph.token_map.contains_key(t.as_str()) {
+                    return Some(t.clone());
+                }
+                crate::subword::case_variants(t)
+                    .into_iter()
+                    .find(|v| self.graph.token_map.contains_key(v.as_str()))
+            })
+            .collect()
+    }
+
+    /// True when at least two of a verified triple's slots (subject, relation,
+    /// object) appear among the prompt's content tokens. A prompt that names
+    /// two ends of a learned fact can be reasoned over; a prompt that merely
+    /// shares one word with some triple cannot.
+    fn prompt_matches_triple(&self, content: &[String]) -> bool {
+        if content.len() < 2 {
+            return false;
+        }
+        let has = |slot: &str| content.iter().any(|c| c.eq_ignore_ascii_case(slot));
+        self.with_cognitive(|idx| {
+            idx.triples.iter().any(|t| {
+                let mut n = 0;
+                if !t.subject.is_empty() && has(&t.subject) {
+                    n += 1;
+                }
+                if !t.relation.is_empty() && has(&t.relation) {
+                    n += 1;
+                }
+                if !t.object.is_empty() && has(&t.object) {
+                    n += 1;
+                }
+                n >= 2
+            })
+        })
+    }
+
+    /// True when some content token has a significant analogy transform in the
+    /// cached index (a grounded derived belief, not a surface match).
+    fn prompt_matches_analogy(&self, content: &[String]) -> bool {
+        self.with_cognitive(|idx| content.iter().any(|c| idx.analogy.has_source_match(c)))
+    }
+
+    /// True when a prompt with no exact context node is still anchored by the
+    /// cognitive index: it names two slots of a verified triple or one of its
+    /// content tokens has a significant analogy transform. Otherwise there is
+    /// nothing grounded to reason over and the candidate loop must refuse.
+    fn prompt_grounded_by_index(&self, tokens: &[String]) -> bool {
+        let content = self.prompt_content_tokens(tokens);
+        if content.len() < 2 {
+            return false;
+        }
+        self.prompt_matches_triple(&content) || self.prompt_matches_analogy(&content)
+    }
+
     /// Minimum confidence (permille) for a subword neighbour to activate. The
     /// random baseline is ~0‰; a case variant scores ~220-240‰ and a one-letter
     /// slip ~90-150‰, so 80‰ admits genuine relatives while rejecting the far
@@ -333,6 +431,11 @@ impl<const WORDS: usize> Engine<WORDS> {
     /// lands on the learned sentence (`France`). In-vocabulary tokens are kept
     /// exactly; tokens with no confident neighbour (or punctuation) are left
     /// unchanged.
+    ///
+    /// Capitalisation is normalised first: an exact-vocabulary case variant
+    /// (`adam` -> `Adam`) is preferred over a subword neighbour, so the same
+    /// token under different casing maps to the same node and the same
+    /// distributional neighbourhood without duplicating vocabulary.
     fn resolve_oov_tokens(&self, tokens: &[String]) -> Vec<String> {
         tokens
             .iter()
@@ -340,6 +443,12 @@ impl<const WORDS: usize> Engine<WORDS> {
                 if tok.chars().any(|c| c.is_alphanumeric())
                     && !self.graph.token_map.contains_key(tok.as_str())
                 {
+                    if let Some(canon) = crate::subword::case_variants(tok)
+                        .into_iter()
+                        .find(|v| self.graph.token_map.contains_key(v.as_str()))
+                    {
+                        return canon;
+                    }
                     let nbrs = self.distributional_neighbours(tok, 2);
                     let confident = nbrs.len() == 1
                         || (nbrs.len() >= 2
@@ -477,30 +586,12 @@ impl<const WORDS: usize> Engine<WORDS> {
         // (subword neighbour) so a typo still matches the learned sentence.
         let resolved = self.resolve_oov_tokens(tokens);
         let tokens: &[String] = &resolved;
-        // Training indexes both fingerprints. A prompt that spans a sentence
+        // Training indexes both fingerprints; a prompt that spans a sentence
         // break uses the full window (it carries the preceding sentence, which
         // disambiguates); a prompt inside one sentence uses the sentence-local
         // key. Each falls back to the other so legacy and sentence-only
         // models both resolve.
-        let q_sentence = self.sentence_context_vector(tokens);
-        let q_legacy = self.context_vector(tokens);
-        let w = crate::graph::CONTEXT_WINDOW.min(tokens.len());
-        let window = &tokens[tokens.len() - w..];
-        // A break strictly inside the trailing window means the prompt spans
-        // sentences: the preceding sentence is then part of the key.
-        let crosses_break = window[..window.len().saturating_sub(1)]
-            .iter()
-            .any(|t| crate::graph::ends_sentence(t));
-        let (first, second) = if crosses_break {
-            (&q_legacy, &q_sentence)
-        } else {
-            (&q_sentence, &q_legacy)
-        };
-        let found = match self.best_context_node(first) {
-            Some(hit) => Some(hit),
-            None if second != first => self.best_context_node(second),
-            None => None,
-        };
+        let found = self.find_context_node(tokens).map(|id| (id, 0u32));
         if let Some((ctx_node, _)) = found {
             self.graph.touch(ctx_node);
             if let Some(tr) = trace.as_deref_mut() {
@@ -533,7 +624,18 @@ impl<const WORDS: usize> Engine<WORDS> {
         // neighbours of the trailing content token. Glue prompt tokens are
         // excluded so a preposition-only prompt yields nothing rather than
         // chaining into unrelated sentences.
-        let frontier = self.continuation_frontier(tokens);
+        //
+        // The fallback is only taken when the prompt is grounded by the
+        // cognitive index (names two slots of a verified triple, or a content
+        // token has a significant analogy transform). A prompt that shares
+        // just a word with the corpus has no learned relation to continue, so
+        // focusing on its last content token would chain into an unrelated
+        // sentence - refuse instead.
+        let frontier = if self.prompt_grounded_by_index(tokens) {
+            self.continuation_frontier(tokens)
+        } else {
+            HashMap::new()
+        };
         if !frontier.is_empty() {
             let (ranked, used_synthetic) = self.token_candidates(&frontier, cfg);
             if let Some(tr) = trace.as_deref_mut() {
@@ -570,6 +672,11 @@ impl<const WORDS: usize> Engine<WORDS> {
         trace: &mut ThoughtTrace,
     ) -> Vec<(NodeId, u64)> {
         let allow_synthetic = cfg.creativity_permille > 0;
+        // Resolve OOV/case-variant prompt tokens exactly as System-1 does so
+        // both routes seed from the same canonical nodes (e.g. `adam` ->
+        // `Adam`), instead of System-2 silently skipping the unknown token.
+        let resolved = self.resolve_oov_tokens(tokens);
+        let tokens: &[String] = &resolved;
 
         // --- Seeds: known prompt token nodes, weighted by distance from the
         // last *known* token (the query's focus). Unknown prompt words are
@@ -579,16 +686,25 @@ impl<const WORDS: usize> Engine<WORDS> {
             .filter_map(|tok| self.graph.token_map.get(tok.as_str()).map(|v| *v))
             .collect();
         let mut activation: HashMap<NodeId, u64> = HashMap::new();
-        for (idx, id) in known.iter().enumerate() {
-            let pos_from_end = known.len() - 1 - idx;
-            let recency: u64 = match pos_from_end {
-                0 => 3000,
-                1 => 1000,
-                2 => 700,
-                _ => 500,
-            };
-            let e = activation.entry(*id).or_insert(0);
-            *e = e.saturating_add(recency).min(1_000_000);
+        let ctx_node = self.find_context_node(tokens);
+        if let Some(ctx_node) = ctx_node {
+            // System-1 would recall from this exact context node directly, so
+            // System-2 anchors on the same node: spreading from the learned
+            // prompt state, not from individual word co-occurrence (which
+            // leaks across sentences that merely share a token).
+            activation.insert(ctx_node, 4000);
+        } else {
+            for (idx, id) in known.iter().enumerate() {
+                let pos_from_end = known.len() - 1 - idx;
+                let recency: u64 = match pos_from_end {
+                    0 => 3000,
+                    1 => 1000,
+                    2 => 700,
+                    _ => 500,
+                };
+                let e = activation.entry(*id).or_insert(0);
+                *e = e.saturating_add(recency).min(1_000_000);
+            }
         }
         if activation.is_empty() {
             return Vec::new();
@@ -726,7 +842,31 @@ impl<const WORDS: usize> Engine<WORDS> {
         // so the hop continues on content anchors; if nothing else was
         // activated the hop simply has nothing to say.
         let roles = self.graph.structural_roles();
-        self.without_glue_candidates(ranked, &roles)
+        let spread: Vec<(NodeId, u64)> = self
+            .without_glue_candidates(ranked, &roles)
+            .into_iter()
+            .filter(|(id, _)| self.node_label(*id).chars().any(|c| c.is_alphanumeric()))
+            .collect();
+        // When the prompt has an exact context node, the observed continuation
+        // from that node is the grounded answer (the same recall System-1
+        // returns). Spreading activation ran above so its synthetic-edge
+        // coverage is still reported in the trace, but it must not outrank the
+        // learned continuation: in creative mode the spread scores are far
+        // larger, so appending them would let weighted sampling drift off the
+        // observed sentence. Fall back to the spread ranking only when the
+        // context itself has no continuation.
+        let Some(ctx_node) = ctx_node else {
+            return spread;
+        };
+        let mut frontier = HashMap::new();
+        frontier.insert(ctx_node, 1000u64);
+        let (recall, used_synthetic) = self.token_candidates(&frontier, cfg);
+        trace.used_synthetic |= used_synthetic;
+        if recall.is_empty() {
+            spread
+        } else {
+            recall
+        }
     }
 
     fn node_label(&self, id: NodeId) -> String {
@@ -1287,14 +1427,37 @@ impl<const WORDS: usize> Engine<WORDS> {
         self.with_cognitive(|idx| idx.templates_mentioning(token).len())
     }
 
+    /// The depth-1 context node that exactly matches the prompt's fingerprint
+    /// (sentence-local key preferred, full-window key as the fallback; the
+    /// order swaps when the prompt spans a sentence break). Both System-1 and
+    /// System-2 anchor on this node so they agree on the prompt's learned
+    /// state.
+    fn find_context_node(&self, tokens: &[String]) -> Option<NodeId> {
+        let resolved = self.resolve_oov_tokens(tokens);
+        let tokens: &[String] = &resolved;
+        let q_sentence = self.sentence_context_vector(tokens);
+        let q_legacy = self.context_vector(tokens);
+        let w = crate::graph::CONTEXT_WINDOW.min(tokens.len());
+        let window = &tokens[tokens.len() - w..];
+        let crosses_break = window[..window.len().saturating_sub(1)]
+            .iter()
+            .any(|t| crate::graph::ends_sentence(t));
+        let (first, second) = if crosses_break {
+            (&q_legacy, &q_sentence)
+        } else {
+            (&q_sentence, &q_legacy)
+        };
+        match self.best_context_node(first) {
+            Some(hit) => Some(hit.0),
+            None if second != first => self.best_context_node(second).map(|h| h.0),
+            None => None,
+        }
+    }
+
     /// True when the prompt has an exact context-node continuation, which is
     /// more specific than discourse synthesis and must win.
     fn has_exact_context(&self, tokens: &[String]) -> bool {
-        let resolved = self.resolve_oov_tokens(tokens);
-        let q_sentence = self.sentence_context_vector(&resolved);
-        let q_legacy = self.context_vector(&resolved);
-        self.best_context_node(&q_sentence).is_some()
-            || (q_legacy != q_sentence && self.best_context_node(&q_legacy).is_some())
+        self.find_context_node(tokens).is_some()
     }
 
     /// Answer a prompt: symbolic trigger first, then graph recall/reasoning.
@@ -1309,6 +1472,7 @@ impl<const WORDS: usize> Engine<WORDS> {
             creativity_permille: cfg.creativity_permille,
             thinking_steps: cfg.thinking_steps,
             complete_sentence: false,
+            no_grounded_match: false,
             cleanups: 0,
         };
 
@@ -1372,20 +1536,32 @@ impl<const WORDS: usize> Engine<WORDS> {
         }
 
         // 2. Graph recall / reasoning.
+        //
+        // Grounding precondition, uniform across System-1 and System-2 and
+        // across thinking_steps/creativity: a prompt may enter the candidate
+        // loop only when it is anchored by an exact context node or by the
+        // cognitive index (two slots of a verified triple, or a significant
+        // analogy transform). An unanchored prompt (e.g. `what`, or a sentence
+        // sharing one word with the corpus) has nothing learned to continue
+        // from; entering the loop would let spreading activation emit an
+        // arbitrary sentence-start token. Refuse instead of guessing.
+        if !self.has_exact_context(&prompt_tokens)
+            && !self.prompt_grounded_by_index(&prompt_tokens)
+        {
+            trace.no_grounded_match = true;
+            return (String::new(), trace);
+        }
         let mut emitted: Vec<String> = Vec::new();
         let mut working_tokens = prompt_tokens.clone();
         for step_idx in 0..cfg.max_tokens {
-            // Once System-1 has emitted at least one token, keep going only
-            // while the extended prefix still has an exact context node. If the
-            // walk leaves the observed sentences the focus token would chain
-            // into an unrelated continuation (word salad), so stop the sentence
-            // rather than drift. System-2 and the first System-1 step are not
-            // gated: they have their own grounding (spreading activation and
-            // the focus-token fallback).
-            if step_idx > 0
-                && cfg.thinking_steps == 0
-                && !self.has_exact_context(&working_tokens)
-            {
+            // Context-drift gate, applied uniformly to System-1 and System-2:
+            // once a token has been emitted, keep going only while the extended
+            // prefix still matches an exact context node. If the walk leaves
+            // the observed sentences the focus token would chain into an
+            // unrelated continuation (word salad), so stop the sentence rather
+            // than drift. Both routes share this gate so a multi-hop System-2
+            // run cannot keep emitting tokens after it has lost context.
+            if step_idx > 0 && !self.has_exact_context(&working_tokens) {
                 break;
             }
             let mut scratch = ThoughtTrace {
@@ -1397,6 +1573,7 @@ impl<const WORDS: usize> Engine<WORDS> {
                 creativity_permille: cfg.creativity_permille,
                 thinking_steps: cfg.thinking_steps,
                 complete_sentence: false,
+                no_grounded_match: false,
                 cleanups: 0,
             };
             let ranked = if cfg.thinking_steps > 0 {
@@ -1420,6 +1597,11 @@ impl<const WORDS: usize> Engine<WORDS> {
                     .map(|(id, s)| (self.node_label(*id), *s as u32))
                     .collect();
             }
+            // Glue -> Glue penalty, applied uniformly to both routes: if the
+            // current focus token is Glue, another Glue token would be an
+            // operator chain with no content anchor, so drop Glue candidates.
+            let roles = self.graph.structural_roles();
+            let ranked = self.without_glue_chain(ranked, &working_tokens, &roles);
             // Repetition guard: drop tokens already emitted; stop the sentence
             // when the ranking offers nothing new (dense graphs otherwise loop).
             // Also drop superseded state objects when the context sets an
@@ -1552,5 +1734,84 @@ mod tests {
         assert!(a.starts_with("no"), "topology should reject a false premise: {a:?}");
         let (a, _) = e.think("What sahiplenir Ali?", &ThinkConfig::default());
         assert_eq!(a, "araba", "topology should retrieve the object: {a:?}");
+    }
+
+    #[test]
+    fn glue_chain_filter_only_fires_when_the_focus_is_glue() {
+        let e = Engine::<32>::new(41);
+        e.train_text("the cat sat on the mat. the dog sat on the rug. the bird sat on the log.");
+        let roles = e.graph.structural_roles();
+        let glue_tok = e
+            .graph
+            .token_map
+            .iter()
+            .map(|x| x.key().clone())
+            .find(|t| roles.is_glue(t))
+            .expect("some token should emerge as Glue");
+        let content_tok = e
+            .graph
+            .token_map
+            .iter()
+            .map(|x| x.key().clone())
+            .find(|t| roles.is_content_anchor(t))
+            .expect("some token should emerge as a Content anchor");
+        let glue_id = *e.graph.token_map.get(&glue_tok).unwrap();
+        let content_id = *e.graph.token_map.get(&content_tok).unwrap();
+        let ranked = vec![(glue_id, 100u64), (content_id, 50u64)];
+
+        // Focus is Glue: the Glue candidate is dropped, the content one stays.
+        let kept = e.without_glue_chain(ranked.clone(), &[glue_tok.clone()], &roles);
+        assert!(
+            kept.iter().all(|(id, _)| !roles.is_glue(&e.node_label(*id))),
+            "Glue -> Glue continuation must be blocked, got {kept:?}"
+        );
+        assert!(kept.iter().any(|(id, _)| *id == content_id));
+
+        // Focus is Content: nothing is dropped (grammar still needs Glue).
+        let kept = e.without_glue_chain(ranked.clone(), &[content_tok.clone()], &roles);
+        assert_eq!(kept.len(), ranked.len());
+    }
+
+    #[test]
+    fn ungrounded_prompt_is_refused_in_every_thinking_mode() {
+        let e = Engine::<32>::new(42);
+        e.train_text("Alice owns a red car. Bob owns a blue bike.");
+        for (steps, creativity) in [(0u32, 0u32), (0, 1000), (3, 0), (3, 1000)] {
+            let cfg = ThinkConfig {
+                thinking_steps: steps,
+                creativity_permille: creativity,
+                max_tokens: 8,
+                ..Default::default()
+            };
+            for prompt in ["what", "who are you", "what fruit did Adam eat"] {
+                let (answer, trace) = e.think(prompt, &cfg);
+                assert_eq!(
+                    answer, "",
+                    "prompt {prompt:?} steps={steps} creativity={creativity} leaked {answer:?}"
+                );
+                assert!(
+                    trace.no_grounded_match,
+                    "prompt {prompt:?} steps={steps} should report no grounded match"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn system2_stays_anchored_on_the_exact_context_node() {
+        let e = Engine::<32>::new(43);
+        e.train_text("Alice owns a red car. Bob owns a blue bike.");
+        let cfg = ThinkConfig {
+            thinking_steps: 3,
+            creativity_permille: 0,
+            max_tokens: 4,
+            ..Default::default()
+        };
+        let (answer, trace) = e.think("Alice owns a red", &cfg);
+        assert!(
+            answer.starts_with("car"),
+            "System-2 on an exact context should recall 'car', got {answer:?}"
+        );
+        assert!(!trace.no_grounded_match);
     }
 }

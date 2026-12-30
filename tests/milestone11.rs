@@ -452,3 +452,52 @@ fn m11_c4_exact_context_continuation_never_drifts() {
         "exact continuation should stop at the sentence end, got {answer:?}"
     );
 }
+
+/// A prompt with no grounded continuation is refused (empty answer, explicit
+/// trace flag) in every thinking mode, instead of emitting word salad from
+/// spreading activation or a loose distributional fallback.
+#[test]
+fn m11_c5_ungrounded_prompt_refused_in_every_mode() {
+    let e = starter_engine();
+    for (steps, creativity) in [(0u32, 0u32), (0, 1000), (3, 0), (3, 1000)] {
+        let cfg = ThinkConfig {
+            thinking_steps: steps,
+            creativity_permille: creativity,
+            max_tokens: 8,
+            ..Default::default()
+        };
+        for prompt in ["what", "who are you", "what fruit did Adam eat"] {
+            let (answer, trace) = e.think(prompt, &cfg);
+            assert_eq!(
+                answer, "",
+                "prompt {prompt:?} steps={steps} creativity={creativity} leaked {answer:?}"
+            );
+            assert!(
+                trace.no_grounded_match,
+                "prompt {prompt:?} steps={steps} should report no grounded match"
+            );
+        }
+    }
+}
+
+/// System-2 on a prompt with an exact context stays anchored on that context:
+/// it recalls the same continuation System-1 returns instead of drifting to a
+/// lone Glue token or an unrelated sentence start.
+#[test]
+fn m11_c6_system2_anchors_on_exact_context() {
+    let e = starter_engine();
+    for creativity in [0u32, 1000] {
+        let cfg = ThinkConfig {
+            thinking_steps: 3,
+            creativity_permille: creativity,
+            max_tokens: 4,
+            ..Default::default()
+        };
+        let (answer, trace) = e.think("Alice owns a red", &cfg);
+        assert!(
+            answer.starts_with("car"),
+            "System-2 should recall the observed continuation 'car', got {answer:?}"
+        );
+        assert!(!trace.no_grounded_match);
+    }
+}

@@ -1127,6 +1127,22 @@ impl<const WORDS: usize> AnalogyIndex<WORDS> {
         idx
     }
 
+    /// True when some stored transformation's source is a significant subword
+    /// match for `a` (the same basis test `predict` applies before it will
+    /// transfer). Cheap: scans the in-memory transform list and never walks
+    /// the graph, so callers can use it as a grounding predicate.
+    pub fn has_source_match(&self, a: &str) -> bool {
+        if self.transforms.is_empty() {
+            return false;
+        }
+        let va = crate::subword::subword_vector::<WORDS>(a);
+        self.transforms.iter().any(|(src, _, _)| {
+            analogy_is_significant::<WORDS>(
+                va.hamming_distance(&crate::subword::subword_vector::<WORDS>(src)),
+            )
+        })
+    }
+
     /// The stored transformation whose `T` is closest to `vec(a) XOR vec(b)`.
     /// Returns `(index, hamming distance)`.
     pub fn closest_transform(&self, a: &str, b: &str) -> Option<(usize, u32)> {
