@@ -8,7 +8,13 @@ param(
 )
 
 $Repo   = Split-Path -Parent $PSScriptRoot
-$Exe    = Join-Path $Repo "target\release\hsg-engine.exe"
+# Cargo honours CARGO_TARGET_DIR when it is set, so the release binary lands
+# there instead of $Repo\target; resolve the same way before checking for it.
+if ($env:CARGO_TARGET_DIR) {
+    $Exe = Join-Path $env:CARGO_TARGET_DIR "release\hsg-engine.exe"
+} else {
+    $Exe = Join-Path $Repo "target\release\hsg-engine.exe"
+}
 $Models = Join-Path $Repo "models"
 $Url    = "http://127.0.0.1:$Port"
 
