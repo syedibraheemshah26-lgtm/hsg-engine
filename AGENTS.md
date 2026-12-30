@@ -13,7 +13,7 @@ Line numbers are function/struct *declaration* lines. Read `start..next_start` f
 - **src/consolidate.rs (585)** - `CLUSTER_SIMILARITY_PERMILLE=500` 22, `CLUSTER_JACCARD_PERMILLE=400` 25, `CLUSTER_CENTROID_PERMILLE=600` 29, `MIN_SIGNATURE_SIZE=2` 31, `MAX_CLUSTERS_PER_LEVEL=64` 33, `level_name` 37, `ConsolidationReport` 47, `jaccard_permille` 53, `overlap_permille` 63, `signature` 81, `consolidate_concepts` 117, `consolidate_level` 152, `centroid_similarity` 245, `bundle_children` 257, `cluster_label` 271, `has_supernode_for` 291, `supernode_levels` 299, `consolidate_relations` 317, `shared_neighbours` 378, `AbductionReport` 391, `abduct_gaps` 411, tests 523+.
 - **src/analogy.rs (1412)** - `bind` 20, `unbind` 29, `role_vector` 37, `encode_fact` 42, `slot_probe` 59, `confidence_permille` 68, `MIN_ANALOGY_CONFIDENCE_PERMILLE=150` 83, `analogy_is_significant` 87, `AnalogyResult` 92, `decode_slot` 101, `solve_analogy` 122, `relation_vector` 166, `transfer` 182, `Triple` 214, `is_content_word` 231, `is_content_in` 237, `RELATIONAL_BRIDGE_MIN_PAIRS=2` 246, `BridgeTable` 251, `discover_relational_bridges` 303, `label_tokens` 425, `extract_triples` 455, `extract_triples_with_bridges` 465, `extract_triples_from_window` 547, `StructureMap` 600, `map_structures` 627, `Invention` 689, `invent` 703, `invent_from_graph` 747, `AnalogyProvenance` 813, `MetaTransformation` 833, `IndexedAnalogy` 848, `AnalogyIndex` 861 (`new` 870, `extract_meta_transformations` 912, `predict_meta` 1011, `insert` 1094, `from_graph` 1113, `from_triples` 1122, `closest_transform` 1132, `predict` 1152), tests 1222+.
 - **src/discourse.rs (656)** - `SlotRole` 34, `SyntaxFrame` 60, `DiscoursePlan` 87, `TripleTemplate` 108, `is_content_eff` 132, `is_glue_eff` 142, `frame_for_sentence` 164, `frame_for_sentence_with_roles` 175, `split_sentences` 262, `sentence_realises` 280, `DiscourseModel` 295, `remember_role_token` 319, `observe_frame` 337, `observe_template` 350, `extract_discourse` 390, `extract_discourse_with_bridges` 402, `fill_frame` 515, `generate` 533, tests 560+.
-- **src/reason.rs (1154)** - `SYNTHETIC_WEIGHT_CAP=1` 16, `PROPAGATION_WEIGHT_CAP=64` 18, `ThinkConfig` 21, `HopTrace` 47, `ThoughtTrace` 59, `cleanup_radius` 77, `WorkingMemory` 89, `cleanup` 110, `Engine` 165 (`new` 170, `train_text` 177), `prompt_tokens` 187, `context_vector` 196, `sentence_context_vector` 213, `best_context_node` 226, `token_candidates` 254, `system1_candidates` 294, `system2_candidates` 375, `node_label` 536, `pick_token` 550, `dream` 593, `analogy` 599, `is_question` 611, `parse_question` 627, `answer_question` 737, `answer_topological` 770, `answer_with_family` 881, `think` 974, `join_tokens` 1111, tests 1132+.
+- **src/reason.rs (~1480)** - `SYNTHETIC_WEIGHT_CAP=1` 16, `PROPAGATION_WEIGHT_CAP=64` 18, `ThinkConfig` 21, `HopTrace` 47, `ThoughtTrace` 59, `cleanup_radius` 77, `WorkingMemory` 89, `cleanup` 110, `Engine` 165 (`new` 170, `train_text` 187, `with_graph` 179, `with_cognitive` 200, `prewarm_cognitive` 220, `verified_triples` 225, `discourse_templates` 230, `is_glue_token` 232, `without_glue_candidates` ~250, `distributional_neighbours` 281, `continuation_frontier` 306, `resolve_oov_tokens` 336, `prompt_tokens` 363), `context_vector`, `sentence_context_vector`, `best_context_node`, `token_candidates`, `system1_candidates`, `system2_candidates`, `synthesize_from_discourse`, `node_label`, `pick_token`, `dream`, `analogy`, `is_question`, `parse_question`, `answer_question`, `answer_topological`, `answer_with_family` (yes/no verification reads cached triples via `with_cognitive`), `has_exact_context`, `think`, `join_tokens`, `template_extends_prompt`, `tpl_prefers`, tests. Cognitive cache field on `Engine` at ~170; `answer_question` topology branches use `with_cognitive` instead of per-question `extract_triples`.
 - **src/persist.rs (675)** - `HSG_MAGIC` 26, `STATE_MAGIC` 30, `HSG_VERSION=3` 31, `PersistError` 39, `SnapshotHeader` 73, `supported_version` 129, **`save_hsg` 140**, `load_hsg` 223, `load_hsg_raw` 267, `load_raw_words` 299, `encode_state_trailer` 348, `split_state_trailer` 360, `GraphSnapshotRaw` 385, `into_snapshot` 423, `decode_header` 472, `read_header` 486, `ColdStore` 509, tests 579+.
 - **src/lsh.rs (368)** - `DEFAULT_TABLES=16` 12, `DEFAULT_SAMPLES=12` 13, `DEFAULT_BUCKETS` 14, `MAX_BUCKET_PROBE=32` 25, `IdentityHasher` 29, `LshIndex` 47 (`insert` 77, `candidates` 91, `estimated_bytes` 119, `compact` 138, `rebuild` 155), `TokenLshIndex` 188 (`LINEAR_FALLBACK_MAX=4096` 200, `MAX_CANDIDATES=512` 202, `insert` 218, `candidates` 234, `needs_linear_fallback` 251), tests 265+.
 - **src/memory.rs (164)** - `RAM_CEILING_*` 11-15, `bytes_per_*` 19-34, `PRUNE_HIGH_WATER_PERMILLE=900` 39, `over_high_water` 42, `RamCeiling` 47, `MemoryMonitor` 81 (`new` 87, `ceiling` 94, `sample_rss` 103, `over_ceiling` 118), tests 128+.
@@ -99,6 +99,36 @@ emergent statistical/topological properties derived from the graph.
   - `tests/milestone11.rs` (m11_b1..b4) covers hierarchy emergence/idempotency,
     meta-transformation extraction, meta-analogy transfer, keyword vs variable and
     long-name anaphora. Full suite: 91 lib + 8 m11 + 92 milestone = 191 pass.
+- **Grounded discourse synthesis + emergent glue blocking is DONE** (module C
+  of milestone11, plus `src/cognition.rs`):
+  - `src/cognition.rs` (new): `CognitiveIndex<WORDS>` caches verified triples,
+    triple-coupled discourse templates, and analogy transforms, keyed by
+    `(node_count, edge_count)` (`is_stale`). `MAX_COGNITIVE_TRIPLES` caps the
+    triple scan.
+  - `src/reason.rs`: `Engine` now owns `cognitive: parking_lot::RwLock<Option<CognitiveIndex>>`
+    with `with_cognitive` (lazy build, transparent rebuild on graph growth),
+    `prewarm_cognitive`, `verified_triples`, `discourse_templates`.
+  - `think()` order: symbolic -> exact context (`has_exact_context`, which
+    resolves OOV tokens first) -> `synthesize_from_discourse` -> candidate loop.
+  - `synthesize_from_discourse`: picks a discourse template that extends the
+    prompt (`template_extends_prompt`, case-insensitive prefix match ignoring a
+    trailing terminator) and returns the continuation plus its source triple;
+    the trace hop label is `discourse:subj|rel|obj`.
+  - Glue blocking: `is_glue_token`, `without_glue_candidates`,
+    `continuation_frontier` (focus = last non-Glue prompt token),
+    `resolve_oov_tokens` (OOV -> subword neighbour, needs
+    `SUBWORD_NEIGHBOUR_MIN_CONFIDENCE_PERMILLE=80` and a
+    `SUBWORD_RESOLVE_MARGIN_PERMILLE=10` lead over the runner-up),
+    `distributional_neighbours`. System-1 continuation stops once the extended
+    prefix loses its exact context (no word-salad drift); a prompt with no
+    grounded successor returns an empty answer.
+  - `src/server.rs`: the background cognitive refresh now also calls
+    `engine.prewarm_cognitive()` on the same single-flight blocking thread, so
+    the first `/api/think` does not pay the index walk.
+  - `tests/milestone11.rs` module C (m11_c1..c4): glue/unknown prompt yields no
+    word salad, distributional neighbour recovers a typo, discourse synthesis
+    is triple-grounded, exact-context continuation never drifts.
+  - Full suite: 91 lib + 104 integration = 195 pass (m11 12 tests, incl. C).
 - Note: `base_state.json` under
   `C:\Users\ABDULLAH\.openhands\agent-canvas\dev_conversations\<id>\` plus the
   agent-server `/api/conversations/<id>/events/search?body=...` endpoint (auth

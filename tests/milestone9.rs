@@ -434,7 +434,7 @@ fn m9_t21_temporal_state_survives_save_and_reload() {
     let path = dir.join("state.hsg");
     save_hsg(&e.graph, &path, "state").unwrap();
     let (loaded, _) = load_hsg::<32>(&path).unwrap();
-    let engine = Engine { graph: loaded };
+    let engine = Engine::with_graph(loaded);
     let cfg = ThinkConfig::default();
     let (a, _) = engine.think("What does Alice own?", &cfg);
     assert_eq!(a, "boat", "current ownership must survive reload: {a:?}");

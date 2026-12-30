@@ -4,6 +4,7 @@
 //! System-2 working-memory reasoning + deterministic symbolic triggers.
 
 pub mod analogy;
+pub mod cognition;
 pub mod consolidate;
 pub mod discourse;
 pub mod dream;

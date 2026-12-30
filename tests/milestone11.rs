@@ -311,3 +311,144 @@ let epsilon = delta + total; print(epsilon);";
         "long operator-like variable names (len > ANAPHORA_MAX_LEN) should emerge via relaxed length"
     );
 }
+// ---------------------------------------------------------------------------
+// Module C: grounded discourse synthesis, emergent glue blocking, and
+// distributional neighbour activation.
+// ---------------------------------------------------------------------------
+use hsg_engine::reason::ThinkConfig;
+use hsg_engine::starter::STARTER_CORPUS;
+fn starter_engine() -> Engine<32> {
+    let e = Engine::<32>::new(0x4853_472D_454E_4749);
+    e.train_text(STARTER_CORPUS);
+    e
+}
+fn default_cfg() -> ThinkConfig {
+    ThinkConfig {
+        thinking_steps: 0,
+        creativity_permille: 0,
+        max_tokens: 16,
+        ..Default::default()
+    }
+}
+fn starter_vocab() -> std::collections::HashSet<String> {
+    tokens(STARTER_CORPUS)
+        .into_iter()
+        .map(|t| t.to_lowercase())
+        .collect()
+}
+fn continuation_tokens(text: &str) -> Vec<String> {
+    tokens(text)
+        .into_iter()
+        .filter(|t| t.chars().any(|c| c.is_alphanumeric()))
+        .map(|t| t.to_lowercase())
+        .collect()
+}
+/// A bare Glue prompt or an unknown word must not seed a word salad: with no
+/// content focus and no confident neighbour, continuation is empty rather than
+/// chaining off an unrelated token.
+#[test]
+fn m11_c1_glue_or_unknown_prompt_yields_no_word_salad() {
+    let e = starter_engine();
+    let cfg = default_cfg();
+    for prompt in ["a", "hey"] {
+        let (answer, _trace) = e.think(prompt, &cfg);
+        let emitted = continuation_tokens(&answer);
+        assert!(
+            emitted.is_empty(),
+            "prompt {prompt:?} produced ungrounded continuation {answer:?}"
+        );
+    }
+}
+/// An out-of-vocabulary token is resolved through its subword neighbour before
+/// context matching, so a one-letter slip still lands on the learned sentence.
+/// This is purely distributional (no spelling dictionary).
+#[test]
+fn m11_c2_distributional_neighbour_recovers_typo() {
+    let e = starter_engine();
+    let cfg = default_cfg();
+    // Each typo prompt must recall the same context node and continuation as
+    // its correctly-spelled counterpart.
+    let cases = [
+        ("Paris is a city in Frnce", "Paris is a city in France"),
+        ("HSG-Engine runs on the CPu", "HSG-Engine runs on the CPU"),
+        ("Water boils at 100 degrees Celsiu", "Water boils at 100 degrees Celsius"),
+    ];
+    for (typo, exact) in cases {
+        let (typo_answer, typo_trace) = e.think(typo, &cfg);
+        let (exact_answer, exact_trace) = e.think(exact, &cfg);
+        let hop = |t: &hsg_engine::reason::ThoughtTrace| {
+            t.hops
+                .first()
+                .and_then(|h| h.activated.first())
+                .map(|(_, l, _)| l.clone())
+                .unwrap_or_default()
+        };
+        assert!(
+            hop(&exact_trace).starts_with("ctx#"),
+            "the correctly-spelled prompt should hit a context node"
+        );
+        assert_eq!(
+            hop(&typo_trace),
+            hop(&exact_trace),
+            "typo prompt {typo:?} should resolve to the same context as {exact:?}"
+        );
+        assert_eq!(typo_answer, exact_answer, "typo prompt {typo:?} continuation");
+    }
+}
+/// A prompt with no exact context node is grounded by discourse synthesis: the
+/// continuation comes from a triple-coupled template and the trace names the
+/// source triple rather than an arbitrary last-token hop.
+#[test]
+fn m11_c3_discourse_synthesis_is_triple_grounded() {
+    let e = starter_engine();
+    let cfg = default_cfg();
+    let (answer, trace) = e.think("the", &cfg);
+    assert!(!answer.is_empty(), "expected a grounded continuation for 'the'");
+    let source = trace
+        .hops
+        .first()
+        .and_then(|h| h.activated.first())
+        .map(|(_, label, _)| label.clone())
+        .unwrap_or_default();
+    assert!(
+        source.starts_with("discourse:"),
+        "synthesis should be traceable to a triple template, got {source:?}"
+    );
+    let vocab = starter_vocab();
+    for tok in continuation_tokens(&answer) {
+        assert!(
+            vocab.contains(&tok),
+            "synthesised token {tok:?} is not in the training corpus"
+        );
+    }
+}
+/// Exact-context continuation stays on the observed sentence: it stops at the
+/// sentence end instead of drifting into unrelated tokens once the extended
+/// prefix no longer matches a learned context.
+#[test]
+fn m11_c4_exact_context_continuation_never_drifts() {
+    let e = starter_engine();
+    let cfg = default_cfg();
+    let (answer, trace) = e.think("Paris is a city in France", &cfg);
+    let source = trace
+        .hops
+        .first()
+        .and_then(|h| h.activated.first())
+        .map(|(_, label, _)| label.clone())
+        .unwrap_or_default();
+    assert!(
+        source.starts_with("ctx#"),
+        "exact prompt should recall its context node, got {source:?}"
+    );
+    let vocab = starter_vocab();
+    for tok in continuation_tokens(&answer) {
+        assert!(
+            vocab.contains(&tok),
+            "continuation token {tok:?} is not in the training corpus"
+        );
+    }
+    assert!(
+        answer.len() <= 8,
+        "exact continuation should stop at the sentence end, got {answer:?}"
+    );
+}

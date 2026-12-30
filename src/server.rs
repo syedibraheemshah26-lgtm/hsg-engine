@@ -262,6 +262,11 @@ impl<const WORDS: usize> AppState<WORDS> {
                 edges: engine.graph.edge_count(),
             };
             let counters = compute_cognitive_counters(&engine.graph);
+            // Build the synthesis index on the same blocking thread so the
+            // first `/api/think` synthesises without paying the graph walk.
+            // Single-flight + signature-keyed, so this runs once per graph
+            // state, never on the async runtime and never on a poll.
+            engine.prewarm_cognitive();
             state.cog_verified.store(counters.verified_triples as u64, Ordering::Relaxed);
             state.cog_frames.store(counters.syntax_frames as u64, Ordering::Relaxed);
             state.cog_patterns.store(counters.analogy_patterns as u64, Ordering::Relaxed);
@@ -288,7 +293,7 @@ impl<const WORDS: usize> AppState<WORDS> {
 
     /// Swap in a newly loaded graph (used by `/api/load`).
     pub fn replace_engine(&self, graph: crate::graph::SparseGraph<WORDS>) {
-        *self.engine.write() = Arc::new(Engine { graph });
+        *self.engine.write() = Arc::new(Engine::with_graph(graph));
         *self.cognitive_cache.lock() = None;
         // A different model has different counters; clear the cached atomics so
         // polls show zeros until the next background refresh fills them in.

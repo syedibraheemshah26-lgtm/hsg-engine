@@ -164,12 +164,22 @@ struct QuestionSlots {
 
 pub struct Engine<const WORDS: usize> {
     pub graph: SparseGraph<WORDS>,
+    /// Lazily built cognitive index (verified triples, discourse templates,
+    /// analogy transformations) keyed by graph size. `None` until the first
+    /// synthesis request, and rebuilt transparently when the graph grows.
+    cognitive: parking_lot::RwLock<Option<crate::cognition::CognitiveIndex<WORDS>>>,
 }
 
 impl<const WORDS: usize> Engine<WORDS> {
     pub fn new(seed: u64) -> Self {
+        Self::with_graph(SparseGraph::new(seed))
+    }
+
+    /// Build an engine around an already-loaded graph.
+    pub fn with_graph(graph: SparseGraph<WORDS>) -> Self {
         Self {
-            graph: SparseGraph::new(seed),
+            graph,
+            cognitive: parking_lot::RwLock::new(None),
         }
     }
 
@@ -182,6 +192,171 @@ impl<const WORDS: usize> Engine<WORDS> {
             .collect();
         self.graph.train_tokens(&tokens);
         tokens.len()
+    }
+
+    /// Run `f` against the cached cognitive index, building it on first use or
+    /// when the graph has changed size since the last build. The build walks
+    /// the graph once, so it is cached rather than repeated per request.
+    fn with_cognitive<R>(&self, f: impl FnOnce(&crate::cognition::CognitiveIndex<WORDS>) -> R) -> R {
+        {
+            let guard = self.cognitive.read();
+            if let Some(idx) = guard.as_ref() {
+                if !idx.is_stale(self.graph.node_count(), self.graph.edge_count()) {
+                    return f(idx);
+                }
+            }
+        }
+        let built = crate::cognition::CognitiveIndex::build(
+            &self.graph,
+            crate::cognition::MAX_COGNITIVE_TRIPLES,
+        );
+        let result = f(&built);
+        *self.cognitive.write() = Some(built);
+        result
+    }
+
+    /// Build and cache the cognitive index now. Used by the server's background
+    /// refresh so the first synthesis request does not pay the one-time walk.
+    pub fn prewarm_cognitive(&self) {
+        self.with_cognitive(|_| ());
+    }
+
+    /// Cached verified triples, for diagnostics and tests.
+    pub fn verified_triples(&self) -> Vec<crate::analogy::Triple> {
+        self.with_cognitive(|idx| idx.triples.clone())
+    }
+
+    /// Cached discourse templates (triple-coupled sentences), for diagnostics.
+    pub fn discourse_templates(&self) -> Vec<crate::discourse::TripleTemplate> {
+        self.with_cognitive(|idx| idx.templates.clone())
+    }
+
+    /// True when `token` is an emergent Structural Glue / Operator node
+    /// (wide branching, high next-token entropy) in this graph.
+    fn is_glue_token(&self, token: &str) -> bool {
+        self.graph.structural_roles().is_glue(token)
+    }
+
+    /// Drop Glue tokens from a candidate ranking. Glue nodes fan out to every
+    /// sentence in the corpus, so a raw token-continuation seed from a Glue
+    /// token produces preposition/article word salad instead of a grounded
+    /// continuation. Content anchors and mid-distribution tokens survive.
+    fn without_glue_candidates(
+        &self,
+        ranked: Vec<(NodeId, u64)>,
+        roles: &crate::roles::TokenRoles,
+    ) -> Vec<(NodeId, u64)> {
+        ranked
+            .into_iter()
+            .filter(|(id, _)| {
+                let tok = self.graph.nodes.get(id).and_then(|n| n.token.clone());
+                match tok {
+                    Some(tok) => !roles.is_glue(&tok),
+                    None => false,
+                }
+            })
+            .collect()
+    }
+
+    /// Minimum confidence (permille) for a subword neighbour to activate. The
+    /// random baseline is ~0‰; a case variant scores ~220-240‰ and a one-letter
+    /// slip ~90-150‰, so 80‰ admits genuine relatives while rejecting the far
+    /// tail of the vocabulary (an accidental near-tie such as `hey`/`Alice`
+    /// scores ~75‰).
+    const SUBWORD_NEIGHBOUR_MIN_CONFIDENCE_PERMILLE: u32 = 80;
+
+    /// Minimum permille lead the top neighbour must have over the runner-up
+    /// before an out-of-vocabulary token is *resolved* to it. A real relative
+    /// stands clearly ahead of the rest of the vocabulary; a random word's
+    /// neighbours are a tie, so it stays unresolved and the prompt yields
+    /// nothing rather than an arbitrary token.
+    const SUBWORD_RESOLVE_MARGIN_PERMILLE: u32 = 10;
+
+    /// Distributional neighbours of `token` that exist in the vocabulary, by
+    /// subword-signature Hamming distance. This is how an out-of-vocabulary or
+    /// rare prompt word still activates a learned token: the subword bundle
+    /// (full-token hash weighted over character n-grams) places morphological
+    /// relatives near each other, so `bikes` lands on `bike` and `Frnce` on
+    /// `France`.
+    fn distributional_neighbours(&self, token: &str, k: usize) -> Vec<(NodeId, u32)> {
+        let baseline = HyperVector::<WORDS>::BITS as u32 / 2;
+        let max_dist = baseline
+            * (1000 - Self::SUBWORD_NEIGHBOUR_MIN_CONFIDENCE_PERMILLE)
+            / 1000;
+        let probe = crate::subword::subword_vector::<WORDS>(token);
+        self.graph
+            .nearest_tokens(&probe, k, max_dist)
+            .into_iter()
+            .filter(|(id, dist)| {
+                if crate::analogy::confidence_permille::<WORDS>(*dist)
+                    < Self::SUBWORD_NEIGHBOUR_MIN_CONFIDENCE_PERMILLE
+                {
+                    return false;
+                }
+                match self.graph.nodes.get(id).and_then(|n| n.token.clone()) {
+                    Some(t) => {
+                        t.chars().any(|c| c.is_alphanumeric()) && !self.is_glue_token(&t)
+                    }
+                    None => false,
+                }
+            })
+            .collect()
+    }
+
+    /// Seed a token frontier from the prompt's focus: the last content (non-
+    /// Glue) token, resolved to its exact node when known or to its subword
+    /// neighbours when it is out of vocabulary. Only the focus token seeds the
+    /// frontier (not the whole prompt) because aggregating several prompt
+    /// tokens sums their outgoing edges and produces a diffuse bag of words
+    /// rather than a continuation of what the prompt is about. Returns an empty
+    /// frontier when there is no content token or it has no learned neighbour,
+    /// so the caller emits nothing rather than chaining off a Glue word.
+    fn continuation_frontier(&self, tokens: &[String]) -> HashMap<NodeId, u64> {
+        let mut frontier: HashMap<NodeId, u64> = HashMap::new();
+        let Some(focus) = tokens.iter().rev().find(|t| !self.is_glue_token(t)) else {
+            return frontier;
+        };
+        if let Some(id) = self.graph.token_map.get(focus.as_str()) {
+            frontier.insert(*id, 500);
+            return frontier;
+        }
+        for (id, dist) in self.distributional_neighbours(focus, 8) {
+            let conf = crate::analogy::confidence_permille::<WORDS>(dist) as u64;
+            let e = frontier.entry(id).or_insert(0);
+            *e = (*e).max(conf);
+        }
+        frontier
+    }
+
+    /// Resolve out-of-vocabulary prompt tokens to their nearest subword
+    /// neighbour before context matching, so a one-letter slip (`Frnce`) still
+    /// lands on the learned sentence (`France`). In-vocabulary tokens are kept
+    /// exactly; tokens with no confident neighbour (or punctuation) are left
+    /// unchanged.
+    fn resolve_oov_tokens(&self, tokens: &[String]) -> Vec<String> {
+        tokens
+            .iter()
+            .map(|tok| {
+                if tok.chars().any(|c| c.is_alphanumeric())
+                    && !self.graph.token_map.contains_key(tok.as_str())
+                {
+                    let nbrs = self.distributional_neighbours(tok, 2);
+                    let confident = nbrs.len() == 1
+                        || (nbrs.len() >= 2
+                            && crate::analogy::confidence_permille::<WORDS>(nbrs[0].1)
+                                >= crate::analogy::confidence_permille::<WORDS>(nbrs[1].1)
+                                    + Self::SUBWORD_RESOLVE_MARGIN_PERMILLE);
+                    if confident && !nbrs.is_empty() {
+                        if let Some(best) =
+                            self.graph.nodes.get(&nbrs[0].0).and_then(|n| n.token.clone())
+                        {
+                            return best;
+                        }
+                    }
+                }
+                tok.clone()
+            })
+            .collect()
     }
 
     fn prompt_tokens(prompt: &str) -> Vec<String> {
@@ -298,6 +473,10 @@ impl<const WORDS: usize> Engine<WORDS> {
         trace: Option<&mut ThoughtTrace>,
     ) -> Vec<(NodeId, u64)> {
         let mut trace = trace;
+        // Resolve any unknown prompt token to its nearest vocabulary relative
+        // (subword neighbour) so a typo still matches the learned sentence.
+        let resolved = self.resolve_oov_tokens(tokens);
+        let tokens: &[String] = &resolved;
         // Training indexes both fingerprints. A prompt that spans a sentence
         // break uses the full window (it carries the preceding sentence, which
         // disambiguates); a prompt inside one sentence uses the sentence-local
@@ -349,16 +528,28 @@ impl<const WORDS: usize> Engine<WORDS> {
             }
             return ranked;
         }
-        // Fallback: direct continuation of the last prompt token.
-        if let Some(last) = tokens.last() {
-            if let Some(id) = self.graph.token_map.get(last.as_str()) {
-                let mut frontier = HashMap::new();
-                frontier.insert(*id, 500u64);
-                let (ranked, used_synthetic) = self.token_candidates(&frontier, cfg);
-                if let Some(tr) = trace.as_deref_mut() {
-                    tr.used_synthetic |= used_synthetic;
-                }
-                return ranked;
+        // Fallback: distributional continuation of the prompt's content
+        // tokens. Exact token nodes first; if none are known, the subword
+        // neighbours of the trailing content token. Glue prompt tokens are
+        // excluded so a preposition-only prompt yields nothing rather than
+        // chaining into unrelated sentences.
+        let frontier = self.continuation_frontier(tokens);
+        if !frontier.is_empty() {
+            let (ranked, used_synthetic) = self.token_candidates(&frontier, cfg);
+            if let Some(tr) = trace.as_deref_mut() {
+                tr.used_synthetic |= used_synthetic;
+            }
+            let roles = self.graph.structural_roles();
+            let kept: Vec<(NodeId, u64)> = self
+                .without_glue_candidates(ranked, &roles)
+                .into_iter()
+                .filter(|(id, _)| self.node_label(*id).chars().any(|c| c.is_alphanumeric()))
+                .collect();
+            // A content prompt whose only successors are Glue or punctuation
+            // has no grounded continuation: emitting the punctuation or the
+            // preposition is noise, so prefer an empty answer.
+            if !kept.is_empty() {
+                return kept;
             }
         }
         Vec::new()
@@ -530,7 +721,12 @@ impl<const WORDS: usize> Engine<WORDS> {
         let mut ranked: Vec<(NodeId, u64)> = token_evidence.into_iter().collect();
         ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         ranked.truncate(cfg.beam_width.max(8));
-        ranked
+        // Glue nodes accumulate evidence from every sentence they touch, so a
+        // raw evidence ranking is dominated by prepositions/articles. Drop them
+        // so the hop continues on content anchors; if nothing else was
+        // activated the hop simply has nothing to say.
+        let roles = self.graph.structural_roles();
+        self.without_glue_candidates(ranked, &roles)
     }
 
     fn node_label(&self, id: NodeId) -> String {
@@ -757,24 +953,26 @@ impl<const WORDS: usize> Engine<WORDS> {
             return self.answer_with_family(&q, &relation, family);
         }
         // The relation is not a known lexical family: ask topology whether it is
-        // a real relation in this graph, then verify against discovered triples.
-        let triples = crate::analogy::extract_triples(&self.graph, 512);
-        let bridges = crate::analogy::BridgeTable::from_triples(&triples);
-        if bridges.is_bridge(&relation) {
-            return self.answer_topological_with_triples(&q, &relation, &triples);
-        }
-        None
+        // a real relation in this graph, then verify against the cached triples.
+        self.with_cognitive(|idx| {
+            let bridges = crate::analogy::BridgeTable::from_triples(&idx.triples);
+            if bridges.is_bridge(&relation) {
+                return self.answer_topological_with_triples(&q, &relation, &idx.triples);
+            }
+            None
+        })
     }
 
-    /// Answer a topology-discovered relation question using a fresh triple scan.
+    /// Answer a topology-discovered relation question using the cached triples.
     fn answer_topological(&self, q: &QuestionSlots) -> Option<String> {
-        let triples = crate::analogy::extract_triples(&self.graph, 512);
         let relation = q.relation.clone()?;
-        let bridges = crate::analogy::BridgeTable::from_triples(&triples);
-        if !bridges.is_bridge(&relation) {
-            return None;
-        }
-        self.answer_topological_with_triples(q, &relation, &triples)
+        self.with_cognitive(|idx| {
+            let bridges = crate::analogy::BridgeTable::from_triples(&idx.triples);
+            if !bridges.is_bridge(&relation) {
+                return None;
+            }
+            self.answer_topological_with_triples(q, &relation, &idx.triples)
+        })
     }
 
     /// Verify a question whose relation was discovered from topology: the
@@ -946,14 +1144,15 @@ impl<const WORDS: usize> Engine<WORDS> {
             return None;
         }
         // General yes/no verification: check the triple exists as an observed
-        // fact (extract_triples) or an edge between the two token nodes.
+        // fact in the cached triple list, or an edge between the two token nodes.
         let subject = q.subject.clone()?;
         let object = q.object.clone()?;
-        let triples = crate::analogy::extract_triples(&self.graph, 512);
-        let found = triples.iter().any(|t| {
-            t.subject.eq_ignore_ascii_case(&subject)
-                && t.object.eq_ignore_ascii_case(&object)
-                && crate::graph::relation_family(&t.relation) == Some(family)
+        let found = self.with_cognitive(|idx| {
+            idx.triples.iter().any(|t| {
+                t.subject.eq_ignore_ascii_case(&subject)
+                    && t.object.eq_ignore_ascii_case(&object)
+                    && crate::graph::relation_family(&t.relation) == Some(family)
+            })
         });
         if found {
             return Some("yes".to_string());
@@ -968,6 +1167,134 @@ impl<const WORDS: usize> Engine<WORDS> {
             }
         }
         None
+    }
+
+    /// Grounded discourse synthesis: find a verified sentence template whose
+    /// leading tokens match the prompt and continue from it. This is the
+    /// "cognitive" path - it draws on the learned `DiscourseModel` (triple-bound
+    /// sentence templates), verified triples, the analogy index and the
+    /// emergent role table, so the reply is a real sentence the graph has
+    /// observed rather than raw next-token chaining.
+    ///
+    /// A template only qualifies when it *extends* the prompt: the prompt's
+    /// content tokens appear in the template in order, and the template is
+    /// longer than the prompt (there is something to say). Among qualifying
+    /// templates the highest observation count wins, then the shortest (most
+    /// specific), then the deterministic key. Glue-only prompts never qualify
+    /// because they have no content token to anchor on.
+    ///
+    /// Returns the continuation string (the part after the prompt) and the
+    /// source triple, or `None` when no template extends the prompt.
+    fn synthesize_from_discourse(
+        &self,
+        tokens: &[String],
+        cfg: &ThinkConfig,
+    ) -> Option<(String, crate::analogy::Triple)> {
+        if tokens.is_empty() {
+            return None;
+        }
+        let roles = self.graph.structural_roles();
+        let content: Vec<usize> = tokens
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                !roles.is_glue(t)
+                    && !crate::graph::ends_sentence(t)
+                    && t.chars().any(|c| c.is_alphanumeric())
+            })
+            .map(|(i, _)| i)
+            .collect();
+        // A Glue-only (or punctuation-only) prompt has no content anchor, so
+        // there is nothing grounded to continue.
+        if content.is_empty() {
+            return None;
+        }
+        // WorkingMemory: bundle the prompt into the register and snap it to the
+        // nearest verified node. The snapped node's token is the query's focus
+        // and is consulted first when locating the sentence template.
+        let mut wm = WorkingMemory::new(self.context_vector(tokens));
+        let focus = wm
+            .cleanup(&self.graph, &[])
+            .and_then(|(id, _)| self.graph.nodes.get(&id).and_then(|n| n.token.clone()))
+            .filter(|t| !roles.is_glue(t));
+        // Anchor on the rarest prompt/focus token that actually appears in a
+        // template; a token with an empty posting list cannot locate a sentence.
+        let candidates: Vec<&String> = focus
+            .iter()
+            .chain(content.iter().map(|&i| &tokens[i]))
+            .collect();
+        let probe = candidates
+            .into_iter()
+            .filter(|t| self.template_posting_len(t) > 0)
+            .min_by_key(|t| self.template_posting_len(t))?;
+
+        self.with_cognitive(|idx| {
+            let mut best: Option<(&crate::discourse::TripleTemplate, usize)> = None;
+            for &ti in idx.templates_mentioning(probe) {
+                let tpl = &idx.templates[ti];
+                let Some(consumed) = template_extends_prompt(&tpl.slots, tokens) else {
+                    continue;
+                };
+                if consumed >= tpl.slots.len() {
+                    continue;
+                }
+                if best.map_or(true, |(b, _)| tpl_prefers(tpl, b)) {
+                    best = Some((tpl, consumed));
+                }
+            }
+            if let Some((tpl, consumed)) = best {
+                return Some((
+                    join_tokens(&tpl.slots[consumed..]),
+                    tpl.triple.clone(),
+                ));
+            }
+            // Creative mode only: when no observed sentence continues the
+            // prompt, transfer the analogy index's transformation onto the
+            // subject and fill the subject's own template with the inferred
+            // object (provenance is inferred, never presented as observed).
+            if cfg.creativity_permille == 0 {
+                return None;
+            }
+            let subject = tokens
+                .iter()
+                .rev()
+                .find(|t| !roles.is_glue(t) && t.chars().any(|c| c.is_alphanumeric()))?;
+            let inferred = idx.analogy.predict(&self.graph, subject)?;
+            let swap = idx.templates_mentioning(subject).iter().copied().find(|&ti| {
+                idx.templates[ti]
+                    .triple
+                    .subject
+                    .eq_ignore_ascii_case(subject)
+                    && idx.templates[ti]
+                        .slots
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case(&idx.templates[ti].triple.object))
+            })?;
+            let tpl = &idx.templates[swap];
+            let object_pos = tpl
+                .slots
+                .iter()
+                .rposition(|s| s.eq_ignore_ascii_case(&tpl.triple.object))?;
+            let mut slots = tpl.slots.clone();
+            slots[object_pos] = inferred.answer.clone();
+            Some((join_tokens(&slots), tpl.triple.clone()))
+        })
+    }
+
+    /// Length of the posting list of templates mentioning `token` (used to pick
+    /// the most selective anchor). Zero when the token is unknown to the index.
+    fn template_posting_len(&self, token: &str) -> usize {
+        self.with_cognitive(|idx| idx.templates_mentioning(token).len())
+    }
+
+    /// True when the prompt has an exact context-node continuation, which is
+    /// more specific than discourse synthesis and must win.
+    fn has_exact_context(&self, tokens: &[String]) -> bool {
+        let resolved = self.resolve_oov_tokens(tokens);
+        let q_sentence = self.sentence_context_vector(&resolved);
+        let q_legacy = self.context_vector(&resolved);
+        self.best_context_node(&q_sentence).is_some()
+            || (q_legacy != q_sentence && self.best_context_node(&q_legacy).is_some())
     }
 
     /// Answer a prompt: symbolic trigger first, then graph recall/reasoning.
@@ -1014,10 +1341,53 @@ impl<const WORDS: usize> Engine<WORDS> {
             return (String::new(), trace);
         }
 
+        // 1c. Grounded cognitive synthesis. When the prompt has no exact
+        // context-node continuation, try to continue it from the learned
+        // discourse templates (verified triples bound to the sentence that
+        // realises them). This is preferred over raw token chaining because
+        // it produces a real observed sentence rather than a Glue fan-out.
+        if !self.has_exact_context(&prompt_tokens) {
+            if let Some((continuation, triple)) =
+                self.synthesize_from_discourse(&prompt_tokens, cfg)
+            {
+                if !continuation.is_empty() {
+                    trace.predicted.push((continuation.clone(), u32::MAX));
+                    trace.hops.push(HopTrace {
+                        step: 0,
+                        activated: vec![(
+                            0,
+                            format!(
+                                "discourse:{}|{}|{}",
+                                triple.subject, triple.relation, triple.object
+                            ),
+                            0,
+                        )],
+                        used_synthetic: false,
+                        cleaned_up_to: None,
+                        clean_radius_used: 0,
+                    });
+                    return (continuation, trace);
+                }
+            }
+        }
+
         // 2. Graph recall / reasoning.
         let mut emitted: Vec<String> = Vec::new();
         let mut working_tokens = prompt_tokens.clone();
         for step_idx in 0..cfg.max_tokens {
+            // Once System-1 has emitted at least one token, keep going only
+            // while the extended prefix still has an exact context node. If the
+            // walk leaves the observed sentences the focus token would chain
+            // into an unrelated continuation (word salad), so stop the sentence
+            // rather than drift. System-2 and the first System-1 step are not
+            // gated: they have their own grounding (spreading activation and
+            // the focus-token fallback).
+            if step_idx > 0
+                && cfg.thinking_steps == 0
+                && !self.has_exact_context(&working_tokens)
+            {
+                break;
+            }
             let mut scratch = ThoughtTrace {
                 prompt: String::new(),
                 symbolic: None,
@@ -1104,6 +1474,39 @@ impl<const WORDS: usize> Engine<WORDS> {
 
         (join_tokens(&emitted), trace)
     }
+}
+
+/// If `prompt` is a prefix of the sentence template `slots`, return the number
+/// of slots consumed (so `slots[consumed..]` is the continuation). Matching is
+/// case-insensitive; a trailing sentence terminator on the prompt is ignored.
+/// Returns `None` when the prompt is not a prefix.
+fn template_extends_prompt(slots: &[String], prompt: &[String]) -> Option<usize> {
+    let mut p: &[String] = prompt;
+    while p.last().map(|t| crate::graph::ends_sentence(t)).unwrap_or(false) {
+        p = &p[..p.len() - 1];
+    }
+    if p.is_empty() || p.len() >= slots.len() {
+        return None;
+    }
+    for (i, pt) in p.iter().enumerate() {
+        if !slots[i].eq_ignore_ascii_case(pt) {
+            return None;
+        }
+    }
+    Some(p.len())
+}
+
+/// Ranking between two candidate templates that both extend the prompt: the
+/// most-observed wins, then the shortest (most specific), then the smaller
+/// deterministic key.
+fn tpl_prefers(a: &crate::discourse::TripleTemplate, b: &crate::discourse::TripleTemplate) -> bool {
+    if a.count != b.count {
+        return a.count > b.count;
+    }
+    if a.slots.len() != b.slots.len() {
+        return a.slots.len() < b.slots.len();
+    }
+    a.key() < b.key()
 }
 
 /// Join tokens with simple detokenization rules: no space before punctuation,

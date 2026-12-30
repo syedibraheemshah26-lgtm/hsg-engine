@@ -151,7 +151,7 @@ fn run<const WORDS: usize>(args: &Args, cfg: &ThinkConfig) {
                         WORDS * 64
                     );
                 }
-                Engine { graph }
+                Engine::with_graph(graph)
             }
             Err(e) => {
                 eprintln!("failed to load {}: {e}", path.display());
@@ -194,7 +194,7 @@ fn run<const WORDS: usize>(args: &Args, cfg: &ThinkConfig) {
                                 WORDS * 64
                             );
                         }
-                        Engine { graph }
+                        Engine::with_graph(graph)
                     }
                     Err(e) => {
                         eprintln!("could not resume {}: {e} (starting empty)", path.display());
